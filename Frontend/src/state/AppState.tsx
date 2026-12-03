@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from 'react'
 import { api } from '@/lib/api'
+import { useRealtimeStream, type RealtimeSnapshot, type StreamConnectionStatus } from '@/lib/liveStream'
 import { recommendations, registerRecommendation, type ActionLogRow, type ActionType, type LogStatus, type SegmentId } from '@/data/mock'
 
 // ---------------------------------------------------------------------------
@@ -193,6 +194,8 @@ function reducer(state: State, action: Action): State {
 type Ctx = {
   state: State
   pendingIds: string[]
+  realtime: RealtimeSnapshot | null
+  streamStatus: StreamConnectionStatus
   approve: (id: string) => Promise<void>
   reject: (id: string, reason: string) => Promise<void>
   edit: (id: string, accounts: number, sendTime?: string) => void
@@ -237,6 +240,9 @@ function relativeTime(iso: string | null): string {
 export function AppStateProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, initialState)
   const toastId = useRef(1)
+  const { snapshot: realtime, connection: streamStatus } = useRealtimeStream()
+  const lastStrategyRunRef = useRef<string | null>(null)
+  const lastActionRunRef = useRef<string | null>(null)
 
   // Theme sync
   useEffect(() => {
@@ -329,6 +335,53 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       cancelled = true
     }
   }, [])
+
+  // Auto-sync recommendations and action logs whenever Strategy or Action Agent completes
+  useEffect(() => {
+    if (!realtime?.agents) return
+    const strat = realtime.agents.find((a) => a.name === 'Strategy Agent')
+    const act = realtime.agents.find((a) => a.name === 'Action Agent')
+
+    if (strat?.last_run && strat.last_run !== lastStrategyRunRef.current) {
+      lastStrategyRunRef.current = strat.last_run
+      api.recommendations().then((recs) => {
+        const recMap: Record<string, RecState> = {}
+        for (const r of recs) {
+          registerRecommendation(r)
+          const id = r.recommendation_id || r.id
+          recMap[id] = {
+            status: mapApiStatusToRec(r.status),
+            decidedBy: r.decided_by ?? undefined,
+            decidedAt: r.decided_at ? relativeTime(r.decided_at) : undefined,
+            rejectReason: r.reject_reason ?? undefined,
+          }
+        }
+        dispatch({ type: 'SET_REC_STATUSES', recs: recMap })
+        dispatch({ type: 'REFRESH_END', label: 'just now' })
+      }).catch(() => {})
+    }
+
+    if (act?.last_run && act.last_run !== lastActionRunRef.current) {
+      lastActionRunRef.current = act.last_run
+      api.actions().then((actionsData) => {
+        const log: ActionLogRow[] = actionsData.log.map((l) => ({
+          id: l.id,
+          time: l.time === 'just now' ? 'just now' : relativeTime(l.time),
+          recommendation: l.recommendation,
+          recId: l.rec_id,
+          type: l.type,
+          segment: l.segment_id,
+          approvedBy: l.approved_by,
+          status: l.status as ActionLogRow['status'],
+          accounts: l.accounts,
+          result: l.result,
+          error: l.error,
+          payload: l.payload,
+        }))
+        dispatch({ type: 'SET_LOG', log })
+      }).catch(() => {})
+    }
+  }, [realtime])
 
   // -------------------------------------------------------------------------
   // Toast helper
@@ -460,6 +513,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     () => ({
       state,
       pendingIds,
+      realtime,
+      streamStatus,
       approve,
       reject,
       edit,
@@ -473,7 +528,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       toast,
       dismissToast: (id) => dispatch({ type: 'DISMISS_TOAST', id }),
     }),
-    [state, pendingIds, approve, reject, edit, refresh, setMode, setAutomation, retry, toast],
+    [state, pendingIds, realtime, streamStatus, approve, reject, edit, refresh, setMode, setAutomation, retry, toast],
   )
 
   return <AppStateContext.Provider value={value}>{children}</AppStateContext.Provider>
