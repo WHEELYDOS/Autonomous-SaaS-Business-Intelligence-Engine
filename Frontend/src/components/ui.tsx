@@ -43,8 +43,8 @@ export function Button({ variant = 'secondary', size = 'md', icon, className, ch
         'inline-flex shrink-0 items-center justify-center gap-2 rounded-lg font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer',
         size === 'sm' ? 'h-8 px-3 text-xs' : 'h-9 px-4 text-sm',
         !children && (size === 'sm' ? 'w-8 px-0' : 'w-9 px-0'),
-        variant === 'primary' && 'bg-gradient-to-r from-accent to-indigo-600 text-on-accent shadow-md shadow-accent/25 hover:brightness-110 hover:shadow-lg hover:shadow-accent/35',
-        variant === 'decision' && 'bg-gradient-to-r from-amber-500 to-amber-600 text-white shadow-md shadow-amber-500/25 hover:brightness-110 hover:shadow-lg hover:shadow-amber-500/35',
+        variant === 'primary' && 'bg-accent text-on-accent hover:bg-accent-strong shadow-sm',
+        variant === 'decision' && 'bg-amber-500 text-white hover:bg-amber-600 shadow-sm',
         variant === 'secondary' && 'border border-line bg-surface hover:bg-raised text-fg hover:border-line-strong hover:shadow-sm',
         variant === 'ghost' && 'text-fg-2 hover:bg-raised hover:text-fg',
         variant === 'danger' && 'border border-risk-high/40 bg-risk-high/10 text-risk-high hover:bg-risk-high/20',
@@ -498,7 +498,7 @@ export function PageHeader({ title, description, agent, agentStatus, right }: { 
   return (
     <div className="col-span-12 flex flex-col md:flex-row md:items-end justify-between gap-4 pb-2">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-fg bg-gradient-to-r from-fg via-fg to-fg-2 bg-clip-text">{title}</h1>
+        <h1 className="text-xl font-semibold tracking-tight text-fg">{title}</h1>
         <p className="mt-1 max-w-2xl text-sm text-fg-2 leading-relaxed">{description}</p>
       </div>
       <div className="flex flex-wrap items-center gap-3">
