@@ -1,295 +1,732 @@
+import { useState } from 'react'
 import { useNavigate, Link } from 'react-router'
-import { ArrowRight, Bot, CheckCircle2, ChevronRight, Cpu, Database, Flame, PartyPopper, ShieldAlert, Sparkles, TrendingDown, TrendingUp, TriangleAlert, XCircle, Zap } from 'lucide-react'
-import { anomalies, headline, kpiTrends, recommendationById, riskDistribution, segments, type ActionLogRow } from '@/data/mock'
+import {
+  Activity,
+  ArrowDownRight,
+  ArrowRight,
+  ArrowUpRight,
+  Bot,
+  CheckCircle2,
+  Clock,
+  Download,
+  Flame,
+  Loader2,
+  ShieldAlert,
+  Sparkles,
+  Users,
+  Wifi,
+  WifiOff,
+  Zap,
+} from 'lucide-react'
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
+import { headline, recommendationById } from '@/data/mock'
 import { fmtInt, fmtMoney } from '@/lib/format'
 import { useApp } from '@/state/AppState'
-import KpiCard from '@/components/KpiCard'
-import RecommendationCard from '@/components/RecommendationCard'
-import DataTable from '@/components/DataTable'
-import { RiskDistribution, SegmentHealthBars } from '@/components/charts'
-import { ActionTypeTag, Button, Card, CardHeader, EmptyState, PageHeader, SegmentChip, Skeleton, StatusPill, cx } from '@/components/ui'
+import { useOverview } from '@/lib/hooks'
+import type { LiveFeedEntry } from '@/lib/liveStream'
+import { Button, cx } from '@/components/ui'
 
-export default function Overview() {
-  const { state, pendingIds, retry } = useApp()
-  const navigate = useNavigate()
-  const loading = state.lastRun.loading
-  const top = pendingIds
-    .map((id) => recommendationById[id])
-    .filter((r): r is NonNullable<typeof r> => Boolean(r))
-    .sort((a, b) => b.mrrRetained - a.mrrRetained)
-    .slice(0, 3)
+function MiniSparkline({ data, isGood = true }: { data: number[]; isGood?: boolean }) {
+  const safeData = data.length >= 2 ? data : [1, 1]
+  const min = Math.min(...safeData)
+  const max = Math.max(...safeData)
+  const range = max - min || 1
+  const width = 110
+  const height = 34
+
+  const points = safeData
+    .map((val, idx) => {
+      const x = (idx / (safeData.length - 1)) * (width - 8) + 4
+      const y = height - 4 - ((val - min) / range) * (height - 8)
+      return `${x.toFixed(1)},${y.toFixed(1)}`
+    })
+    .join(' ')
 
   return (
-    <div className="col-span-12 space-y-6 anim-fade-in">
-      <PageHeader
-        title="Good morning, Priya"
-        description="Autonomous churn prevention engine continuously monitoring 12,480 accounts and predicting revenue risk."
-        agent="5 AI Agents"
-        agentStatus={state.lastRun.loading ? 'Running ML Pipeline…' : `Synced ${state.lastRun.label}`}
+    <svg width={width} height={height} className="overflow-visible" aria-hidden="true">
+      <polyline
+        fill="none"
+        stroke={isGood ? '#3b82f6' : '#f43f5e'}
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        points={points}
       />
+    </svg>
+  )
+}
 
-      {/* Executive AI Intelligence Briefing Banner */}
-      <div className="relative overflow-hidden rounded-2xl border border-accent/25 bg-gradient-to-r from-accent/15 via-indigo-900/20 to-surface p-6 shadow-xl backdrop-blur-xl transition-all duration-300 hover:border-accent/40">
-        <div className="absolute top-0 right-0 -mt-10 -mr-10 size-48 rounded-full bg-accent/10 blur-3xl" aria-hidden />
-        <div className="absolute bottom-0 left-1/3 -mb-8 size-36 rounded-full bg-indigo-500/10 blur-2xl" aria-hidden />
+const SCENARIO_LABELS: Record<string, string> = {
+  normal: 'Normal Business',
+  churn_spike: 'Churn Spike',
+  payment_failure: 'Payment Failure',
+  feature_decline: 'Feature Decline',
+  support_overload: 'Support Overload',
+  customer_growth: 'Customer Growth',
+  retention_success: 'Retention Success',
+}
 
-        <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-2">
-            <div className="inline-flex items-center gap-2 rounded-full border border-accent/30 bg-accent/10 px-3 py-1 text-xs font-semibold text-accent shadow-xs">
-              <Sparkles size={13} className="text-accent animate-pulse" />
-              <span>Autonomous Intelligence Briefing</span>
-              <span className="size-1.5 rounded-full bg-accent pulse-radar" />
+export default function Overview() {
+  const { pendingIds, realtime, streamStatus } = useApp()
+  const { data: liveOverview } = useOverview()
+  const navigate = useNavigate()
+
+  const biz = realtime?.kpis?.business
+  const prod = realtime?.kpis?.product
+  const exp = realtime?.kpis?.experiment
+
+  // Consistent persisted KPIs from 1s stream with API/baseline fallbacks
+  const totalMrr = biz?.mrr ?? liveOverview?.mrr ?? headline.mrr
+  const arr = biz?.arr ?? Math.round(totalMrr * 12)
+  const totalAccounts = biz?.total_customers ?? liveOverview?.accounts ?? headline.accounts
+  const activeUsers = biz?.active_users ?? totalAccounts
+  const newSignups = biz?.new_signups ?? 0
+  const atRiskAccounts = biz?.at_risk_customers ?? liveOverview?.at_risk ?? headline.atRisk
+  const mrrAtRisk = biz?.mrr_at_risk ?? liveOverview?.mrr_at_risk ?? headline.mrrAtRisk
+  const churnRate = biz?.churn_rate ?? liveOverview?.churn_90 ?? headline.churn90
+  const retentionRate = biz?.retention_rate ?? Number((100 - churnRate).toFixed(1))
+  const paymentSuccessRate = biz?.payment_success_rate ?? 96.4
+  const paymentFailures = biz?.payment_failure_count ?? 0
+
+  const [timeRange, setTimeRange] = useState<'LIVE' | '30D' | '90D' | '1Y'>('LIVE')
+  const [metricFilter, setMetricFilter] = useState<'mrr' | 'at_risk' | 'all'>('all')
+  const [activityTab, setActivityTab] = useState<'all' | 'events' | 'payments' | 'agents'>('all')
+  const [showAiRecommendations, setShowAiRecommendations] = useState(false)
+
+  // Live 1s trend series from backend ring buffer
+  const liveTrends = (realtime?.trends ?? []).map((t) => ({
+    label: t.time,
+    mrr: t.mrr,
+    atRisk: t.at_risk_mrr,
+    churn: t.churn_rate,
+  }))
+
+  const mrrSpark = liveTrends.length >= 2 ? liveTrends.map((d) => d.mrr) : [435, 442, 448, 452, Math.round(totalMrr / 1000)]
+  const activeSpark = (realtime?.trends ?? []).length >= 2
+    ? (realtime?.trends ?? []).map((t) => t.active_users)
+    : [6820, 6910, 6980, 7020, activeUsers]
+  const churnSpark = liveTrends.length >= 2 ? liveTrends.map((d) => d.churn) : [14.2, 13.5, 12.8, 12.1, churnRate]
+  const atRiskSpark = liveTrends.length >= 2
+    ? liveTrends.map((d) => d.atRisk)
+    : [135, 131, 126, 123, Math.round(mrrAtRisk / 1000)]
+
+  // Historical baseline curves scaled accurately to persisted totalMrr
+  const baseScale = totalMrr / 456000
+  const chartData1Y = [
+    { label: 'Jan', mrr: Math.round(420 * baseScale), atRisk: Math.round(138 * baseScale) },
+    { label: 'Mar', mrr: Math.round(431 * baseScale), atRisk: Math.round(132 * baseScale) },
+    { label: 'May', mrr: Math.round(442 * baseScale), atRisk: Math.round(127 * baseScale) },
+    { label: 'Jul', mrr: Math.round(450 * baseScale), atRisk: Math.round(122 * baseScale) },
+    { label: 'Sep', mrr: Math.round(454 * baseScale), atRisk: Math.round(118 * baseScale) },
+    { label: 'Live', mrr: Math.round(totalMrr / 1000), atRisk: Math.round(mrrAtRisk / 1000) },
+  ]
+  const chartData90D = [
+    { label: 'W-10', mrr: Math.round(449 * baseScale), atRisk: Math.round(125 * baseScale) },
+    { label: 'W-6', mrr: Math.round(452 * baseScale), atRisk: Math.round(122 * baseScale) },
+    { label: 'W-2', mrr: Math.round(455 * baseScale), atRisk: Math.round(119 * baseScale) },
+    { label: 'Live', mrr: Math.round(totalMrr / 1000), atRisk: Math.round(mrrAtRisk / 1000) },
+  ]
+  const chartData30D = [
+    { label: 'D-20', mrr: Math.round(454 * baseScale), atRisk: Math.round(120 * baseScale) },
+    { label: 'D-10', mrr: Math.round(455 * baseScale), atRisk: Math.round(118 * baseScale) },
+    { label: 'Live', mrr: Math.round(totalMrr / 1000), atRisk: Math.round(mrrAtRisk / 1000) },
+  ]
+
+  const currentChartData =
+    timeRange === 'LIVE'
+      ? liveTrends.length >= 2
+        ? liveTrends
+        : chartData30D
+      : timeRange === '1Y'
+      ? chartData1Y
+      : timeRange === '90D'
+      ? chartData90D
+      : chartData30D
+
+  // Real live feed (Customer events + Agent executions)
+  const feedItems: LiveFeedEntry[] = realtime?.feed ?? []
+  const filteredFeed = feedItems.filter((item) => {
+    if (activityTab === 'all') return true
+    if (activityTab === 'agents') return item.kind === 'agent_execution'
+    if (activityTab === 'payments') return item.event_type.includes('payment') || item.event_type.includes('subscription')
+    if (activityTab === 'events') return item.kind === 'customer_event'
+    return true
+  })
+
+  const agents = realtime?.agents ?? []
+  const topRecommendations = pendingIds
+    .map((id) => recommendationById[id])
+    .filter((r): r is NonNullable<typeof r> => Boolean(r))
+    .slice(0, 3)
+
+  const activeScenario = realtime?.simulation?.scenario ?? 'normal'
+  const isSimRunning = Boolean(realtime?.simulation?.is_running ?? true)
+
+  return (
+    <div className="col-span-12 space-y-5">
+      {/* ------------------------------------------------------------- */}
+      {/* LIVE REAL-TIME TELEMETRY BAR (1-Second Clock & Status)        */}
+      {/* ------------------------------------------------------------- */}
+      <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
+          <span
+            className={cx(
+              'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold border',
+              streamStatus === 'connected' && isSimRunning
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+            )}
+          >
+            {streamStatus === 'connected' ? <Wifi size={12} /> : <WifiOff size={12} />}
+            <span>
+              {streamStatus === 'connected'
+                ? isSimRunning
+                  ? 'LIVE · 1s Stream'
+                  : 'PAUSED'
+                : streamStatus === 'reconnecting'
+                ? 'RECONNECTING…'
+                : 'CONNECTING…'}
+            </span>
+          </span>
+
+          <span className="inline-flex items-center gap-1.5 text-xs font-mono text-white bg-[#121633] px-2.5 py-1 rounded-lg border border-white/10">
+            <Clock size={12} className="text-blue-400" />
+            <span>{realtime?.display_clock ?? '--:--:--'}</span>
+          </span>
+
+          <span className="inline-flex items-center gap-1.5 text-xs text-[#8f9bc3]">
+            Scenario:
+            <strong className="text-white font-semibold">
+              {SCENARIO_LABELS[activeScenario] ?? activeScenario}
+            </strong>
+          </span>
+        </div>
+
+        <div className="flex items-center gap-4 text-xs text-[#8f9bc3]">
+          <span>
+            Events Processed:{' '}
+            <strong className="text-white font-mono">
+              {fmtInt(realtime?.kpis?.total_events_emitted ?? liveOverview?.live_event_count ?? 0)}
+            </strong>
+          </span>
+          <span>
+            Causal Evidence:{' '}
+            <strong className="text-blue-400 font-mono">
+              {realtime?.causal_evidence_pending ?? 0}/{realtime?.causal_evidence_threshold ?? 12}
+            </strong>
+          </span>
+        </div>
+      </div>
+
+      {/* ------------------------------------------------------------- */}
+      {/* ROW 1: 4 Top KPI Cards (Real 1-Second Aggregated Business KPIs) */}
+      {/* ------------------------------------------------------------- */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {/* Card 1: MRR & ARR */}
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm transition-all duration-200 hover:border-blue-500/30">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <span className="text-blue-400 font-bold text-sm">$</span>
+              <span className="text-xs font-semibold text-white/90">Monthly Recurring Revenue</span>
             </div>
-            <h2 className="text-xl font-bold tracking-tight text-fg">
-              {pendingIds.length > 0
-                ? `${pendingIds.length} high-impact retention actions are ready for execution`
-                : 'All retention recommendations processed and up to date'}
-            </h2>
-            <p className="max-w-2xl text-xs md:text-sm text-fg-2 leading-relaxed">
-              Causal analysis detected building churn risk in <strong className="text-fg font-semibold">SMB</strong> and <strong className="text-fg font-semibold">Starters</strong> tiers. Executing top recommendations is estimated to protect up to <strong className="text-amber-400 font-semibold">$24,800/mo</strong> in recurring revenue.
+            <ArrowUpRight size={14} className="text-emerald-400" />
+          </div>
+
+          <div className="mt-3">
+            <span className="text-2xl lg:text-[28px] font-bold tracking-tight text-white">
+              {fmtMoney(totalMrr)}
+            </span>
+          </div>
+
+          <div className="mt-3 flex items-end justify-between">
+            <div className="text-xs">
+              <span className="font-semibold text-emerald-400 block">ARR {fmtMoney(arr)}</span>
+              <span className="text-[11px] text-[#8f9bc3]">{paymentSuccessRate}% billing success</span>
+            </div>
+            <MiniSparkline data={mrrSpark} isGood />
+          </div>
+        </div>
+
+        {/* Card 2: Active Customers & Signups */}
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm transition-all duration-200 hover:border-blue-500/30">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <Users size={14} className="text-blue-400" />
+              <span className="text-xs font-semibold text-white/90">Active Customers</span>
+            </div>
+            <ArrowUpRight size={14} className="text-emerald-400" />
+          </div>
+
+          <div className="mt-3">
+            <span className="text-2xl lg:text-[28px] font-bold tracking-tight text-white">
+              {fmtInt(biz?.active_customers ?? totalAccounts)}
+            </span>
+          </div>
+
+          <div className="mt-3 flex items-end justify-between">
+            <div className="text-xs">
+              <span className="font-semibold text-emerald-400 block">+{fmtInt(newSignups)} new signups</span>
+              <span className="text-[11px] text-[#8f9bc3]">{fmtInt(activeUsers)} active users</span>
+            </div>
+            <MiniSparkline data={activeSpark} isGood />
+          </div>
+        </div>
+
+        {/* Card 3: Churn Rate & Retention Rate */}
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm transition-all duration-200 hover:border-blue-500/30">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <Activity size={14} className="text-blue-400" />
+              <span className="text-xs font-semibold text-white/90">Churn & Retention Rate</span>
+            </div>
+            <ArrowDownRight size={14} className="text-emerald-400" />
+          </div>
+
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-2xl lg:text-[28px] font-bold tracking-tight text-white">
+              {churnRate.toFixed(1)}%
+            </span>
+            <span className="text-xs font-semibold text-emerald-400">({retentionRate.toFixed(1)}% retained)</span>
+          </div>
+
+          <div className="mt-3 flex items-end justify-between">
+            <div className="text-xs">
+              <span className="font-semibold text-white block">{fmtInt(biz?.cancelled_subscriptions ?? 0)} cancelled</span>
+              <span className="text-[11px] text-[#8f9bc3]">{fmtInt(biz?.new_subscriptions ?? 0)} new subs</span>
+            </div>
+            <MiniSparkline data={churnSpark} isGood={false} />
+          </div>
+        </div>
+
+        {/* Card 4: Revenue At Risk & Payment Alerts */}
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm transition-all duration-200 hover:border-blue-500/30">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <ShieldAlert size={14} className="text-rose-400" />
+              <span className="text-xs font-semibold text-white/90">Revenue At Risk</span>
+            </div>
+            <ArrowDownRight size={14} className="text-rose-400" />
+          </div>
+
+          <div className="mt-3">
+            <span className="text-2xl lg:text-[28px] font-bold tracking-tight text-white">
+              {fmtMoney(mrrAtRisk)}
+            </span>
+          </div>
+
+          <div className="mt-3 flex items-end justify-between">
+            <div className="text-xs">
+              <span className="font-semibold text-rose-400 block">{fmtInt(atRiskAccounts)} at-risk accounts</span>
+              <span className="text-[11px] text-[#8f9bc3]">{fmtInt(paymentFailures)} payment failures</span>
+            </div>
+            <MiniSparkline data={atRiskSpark} isGood={false} />
+          </div>
+        </div>
+      </div>
+
+      {/* ------------------------------------------------------------- */}
+      {/* LIVE 5-AGENT ORCHESTRATION STATUS STRIP                       */}
+      {/* ------------------------------------------------------------- */}
+      {agents.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          {agents.map((ag) => {
+            const isRunning = ag.status === 'running'
+            const isDone = ag.status === 'completed'
+            return (
+              <div
+                key={ag.name}
+                className={cx(
+                  'rounded-xl border p-3 transition-all',
+                  isRunning
+                    ? 'border-blue-500/60 bg-[#1e254e] shadow-sm shadow-blue-500/15'
+                    : 'border-white/[0.08] bg-[#161c3d]',
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Bot size={13} className={isRunning ? 'text-blue-400' : 'text-emerald-400'} />
+                    <span className="text-xs font-bold text-white truncate">{ag.name}</span>
+                  </div>
+                  {isRunning ? (
+                    <Loader2 size={12} className="animate-spin text-blue-400 shrink-0" />
+                  ) : isDone ? (
+                    <CheckCircle2 size={12} className="text-emerald-400 shrink-0" />
+                  ) : (
+                    <span className="size-2 rounded-full bg-slate-500 shrink-0" />
+                  )}
+                </div>
+                <p className="mt-1.5 text-[11px] text-[#8f9bc3] truncate">{ag.detail}</p>
+                <div className="mt-1.5 flex items-center justify-between text-[10px] font-mono text-[#5e6b94]">
+                  <span>{isRunning ? 'Processing…' : ag.status.toUpperCase()}</span>
+                  <span>{ag.processed ? `${fmtInt(ag.processed)} recs` : ''} {ag.duration_s ? `· ${ag.duration_s}s` : ''}</span>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* ------------------------------------------------------------- */}
+      {/* ROW 2: Two-Column Layout (Live Trajectory & Mixed Event Feed) */}
+      {/* ------------------------------------------------------------- */}
+      <div className="grid grid-cols-12 gap-6">
+        {/* Left Column (col-span-8): Live MRR/Risk Trajectory + Product & Experiment Summary */}
+        <div className="col-span-12 lg:col-span-8 space-y-6">
+          <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-white tracking-tight">Live Revenue & Risk Trajectory</h2>
+                <p className="text-xs text-[#8f9bc3] mt-0.5">
+                  Calculated directly from active recurring subscriptions and live churn scores
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="inline-flex items-center rounded-xl bg-[#202752] p-1 border border-white/5 text-xs">
+                  {(['LIVE', '30D', '90D', '1Y'] as const).map((range) => (
+                    <button
+                      key={range}
+                      type="button"
+                      onClick={() => setTimeRange(range)}
+                      className={cx(
+                        'px-3 py-1 rounded-lg font-semibold transition-all cursor-pointer',
+                        timeRange === range
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-[#8f9bc3] hover:text-white',
+                      )}
+                    >
+                      {range === 'LIVE' ? '1s Live' : range}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const headers = 'Timestamp,Total_MRR_k,At_Risk_MRR_k\n'
+                    const rows = currentChartData.map((d) => `${d.label},${d.mrr},${d.atRisk}`).join('\n')
+                    const blob = new Blob([headers + rows], { type: 'text/csv' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = `revenue_analytics_${timeRange}.csv`
+                    a.click()
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#222a57] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2c366e] transition-colors cursor-pointer"
+                >
+                  <Download size={13} />
+                  <span>Export</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setMetricFilter(metricFilter === 'mrr' ? 'all' : 'mrr')}
+                className={cx(
+                  'rounded-lg px-3 py-1 text-xs font-semibold transition-all cursor-pointer',
+                  metricFilter === 'mrr' || metricFilter === 'all'
+                    ? 'bg-[#8b5cf6] text-white shadow-xs'
+                    : 'border border-white/10 bg-[#202752] text-[#8f9bc3]',
+                )}
+              >
+                Total MRR ($k)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMetricFilter(metricFilter === 'at_risk' ? 'all' : 'at_risk')}
+                className={cx(
+                  'rounded-lg px-3 py-1 text-xs font-semibold transition-all cursor-pointer',
+                  metricFilter === 'at_risk' || metricFilter === 'all'
+                    ? 'bg-[#00e5ff] text-slate-950 shadow-xs'
+                    : 'border border-white/10 bg-[#202752] text-[#8f9bc3]',
+                )}
+              >
+                Revenue At Risk ($k)
+              </button>
+              <Link
+                to="/churn-risk"
+                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 inline-flex items-center gap-1"
+              >
+                <span>Churn Risk Analysis</span>
+                <ArrowRight size={11} />
+              </Link>
+            </div>
+
+            <div className="mt-5 h-[265px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={currentChartData} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" vertical={false} />
+                  <XAxis dataKey="label" stroke="#5e6b94" fontSize={11} tickLine={false} />
+                  <YAxis stroke="#5e6b94" fontSize={11} tickLine={false} tickFormatter={(val) => `$${val}k`} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#121633',
+                      borderColor: 'rgba(255,255,255,0.12)',
+                      borderRadius: 12,
+                      fontSize: 12,
+                      color: '#ffffff',
+                    }}
+                    formatter={(val: any, name: any) => [
+                      `$${Number(val).toLocaleString()}k`,
+                      name === 'mrr' ? 'Total MRR' : 'Revenue At Risk',
+                    ]}
+                  />
+                  {(metricFilter === 'mrr' || metricFilter === 'all') && (
+                    <Line
+                      type="monotone"
+                      dataKey="mrr"
+                      name="mrr"
+                      stroke="#b388ff"
+                      strokeWidth={2.5}
+                      dot={false}
+                      isAnimationActive={false}
+                    />
+                  )}
+                  {(metricFilter === 'at_risk' || metricFilter === 'all') && (
+                    <Line
+                      type="monotone"
+                      dataKey="atRisk"
+                      name="atRisk"
+                      stroke="#00e5ff"
+                      strokeWidth={2.5}
+                      dot={false}
+                      isAnimationActive={false}
+                    />
+                  )}
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            {/* Product & Treatment/Control Metrics Bar */}
+            <div className="mt-5 pt-4 border-t border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl bg-[#121633] p-3 border border-white/5">
+                <span className="text-[10px] text-[#8f9bc3] uppercase block">Top Used Feature</span>
+                <span className="font-bold text-white mt-0.5 block truncate">
+                  {prod?.most_used_features?.[0]?.feature ?? 'TechSupport'}
+                </span>
+                <span className="text-[11px] text-emerald-400">
+                  {prod?.most_used_features?.[0]?.adoption_pct ?? 42}% adoption
+                </span>
+              </div>
+
+              <div className="rounded-xl bg-[#121633] p-3 border border-white/5">
+                <span className="text-[10px] text-[#8f9bc3] uppercase block">Feature Usage / Sessions</span>
+                <span className="font-bold text-white mt-0.5 block">
+                  {fmtInt(prod?.total_feature_usage ?? 0)}
+                </span>
+                <span className="text-[11px] text-blue-400">
+                  {fmtInt(prod?.product_session_count ?? 0)} sessions
+                </span>
+              </div>
+
+              <div className="rounded-xl bg-[#121633] p-3 border border-white/5">
+                <span className="text-[10px] text-[#8f9bc3] uppercase block">Feature Engagement</span>
+                <span className="font-bold text-white mt-0.5 block">{prod?.feature_engagement ?? 74}%</span>
+                <span className="text-[11px] text-[#8f9bc3]">
+                  Low: {prod?.least_used_features?.[0]?.feature ?? 'StreamingTV'}
+                </span>
+              </div>
+
+              <div className="rounded-xl bg-[#121633] p-3 border border-white/5">
+                <span className="text-[10px] text-[#8f9bc3] uppercase block">Treatment vs Control</span>
+                <span className="font-bold text-emerald-400 mt-0.5 block">
+                  {exp && exp.treatment_count > 0
+                    ? `${exp.measured_lift_pts >= 0 ? '+' : ''}${exp.measured_lift_pts} pts lift`
+                    : 'Awaiting Cohort'}
+                </span>
+                <span className="text-[11px] text-[#8f9bc3]">
+                  {exp ? `${exp.treatment_count}T / ${exp.control_count}C` : '0T / 0C'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Column (col-span-4): Unified Real-Time Event & Agent Feed */}
+        <div className="col-span-12 lg:col-span-4 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm flex flex-col">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-lg font-bold text-white tracking-tight">Live Activity Stream</h2>
+              <p className="text-xs text-[#8f9bc3] mt-0.5">Real-time events & autonomous agents</p>
+            </div>
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-400">
+              <span className="size-1.5 rounded-full bg-emerald-400 animate-ping" />
+              1s Push
+            </span>
+          </div>
+
+          <div className="mt-4 flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
+            {([
+              ['all', 'All'],
+              ['events', 'Customer'],
+              ['payments', 'Billing'],
+              ['agents', 'Agents'],
+            ] as const).map(([tab, label]) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setActivityTab(tab)}
+                className={cx(
+                  'px-3 py-1 rounded-lg font-semibold transition-all cursor-pointer whitespace-nowrap',
+                  activityTab === tab
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-[#8f9bc3] hover:text-white',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="mt-4 space-y-2.5 flex-1 overflow-y-auto max-h-[395px] pr-1">
+            {filteredFeed.length > 0 ? (
+              filteredFeed.map((item) => {
+                const timeStr = item.timestamp ? new Date(item.timestamp).toLocaleTimeString([], { hour12: false }) : '--:--:--'
+                return (
+                  <div
+                    key={item.id}
+                    className={cx(
+                      'rounded-xl border p-3 transition-all',
+                      item.kind === 'agent_execution'
+                        ? 'border-blue-500/30 bg-[#1c2450]'
+                        : 'border-white/5 bg-[#1b2248]/80 hover:border-blue-500/30',
+                    )}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono text-[10px] text-[#5e6b94]">{timeStr}</span>
+                          <span
+                            className={cx(
+                              'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider border',
+                              item.tone === 'agent'
+                                ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                                : item.tone === 'good'
+                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                                : item.tone === 'bad'
+                                ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+                                : item.tone === 'warn'
+                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                : 'bg-white/10 text-blue-300 border-white/10',
+                            )}
+                          >
+                            {item.badge}
+                          </span>
+                        </div>
+                        <p className="text-xs font-bold text-white mt-1 truncate">{item.title}</p>
+                        <p className="text-[11px] text-[#8f9bc3] truncate mt-0.5">{item.detail}</p>
+                      </div>
+
+                      {item.amount && (
+                        <span
+                          className={cx(
+                            'text-[11px] font-bold shrink-0',
+                            item.tone === 'bad'
+                              ? 'text-rose-400'
+                              : item.tone === 'warn'
+                              ? 'text-amber-300'
+                              : 'text-emerald-400',
+                          )}
+                        >
+                          {item.amount}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )
+              })
+            ) : (
+              <div className="py-12 text-center text-xs text-[#8f9bc3]">
+                Waiting for live simulation stream…
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ------------------------------------------------------------- */}
+      {/* ROW 3: Autonomous BI Intelligence & Retention Decision Bar    */}
+      {/* ------------------------------------------------------------- */}
+      <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-2 rounded-full bg-blue-500/10 px-2.5 py-0.5 text-xs font-semibold text-blue-400 border border-blue-500/20">
+              <Sparkles size={12} />
+              <span>Strategy & Action Agent Fleet</span>
+              <span className="size-1 rounded-full bg-blue-400" />
+              <span className="text-emerald-400 font-medium">Live Loop Active</span>
+            </div>
+            <h3 className="text-base font-bold text-white">Autonomous Retention Intelligence</h3>
+            <p className="text-xs text-[#8f9bc3]">
+              Real-time monitoring across {fmtInt(totalAccounts)} accounts.
+              {pendingIds.length > 0 ? (
+                <> <strong className="text-amber-400 font-semibold">{pendingIds.length} retention proposals</strong> awaiting human-in-the-loop review.</>
+              ) : (
+                <> All priority retention actions have been evaluated.</>
+              )}
             </p>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-3">
-            {pendingIds.length > 0 && (
-              <Button
-                variant="decision"
-                size="md"
-                onClick={() => navigate('/recommendations?tab=pending')}
-                icon={<Zap size={15} />}
-                className="shadow-lg shadow-amber-500/20 font-semibold"
-              >
-                Review {pendingIds.length} Actions
-              </Button>
-            )}
+          <div className="flex shrink-0 items-center gap-3">
             <Button
               variant="secondary"
-              size="md"
-              onClick={() => navigate('/churn-risk')}
-              icon={<ShieldAlert size={15} className="text-risk-high" />}
+              size="sm"
+              onClick={() => setShowAiRecommendations(!showAiRecommendations)}
+              icon={<Sparkles size={13} className="text-blue-400" />}
             >
-              Analyze Churn Risk
+              {showAiRecommendations ? 'Hide Quick View' : `Quick View (${pendingIds.length})`}
+            </Button>
+            <Button
+              variant="decision"
+              size="sm"
+              onClick={() => navigate('/recommendations')}
+              icon={<Zap size={13} />}
+            >
+              Review Recommendations
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => navigate('/churn-risk')}
+              icon={<ShieldAlert size={13} className="text-rose-400" />}
+            >
+              Analyze Churn
             </Button>
           </div>
         </div>
-      </div>
 
-      {/* 5-Agent Live Telemetry Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        {[
-          { name: '1. User Behavior', model: 'HDBSCAN + RFM', status: '5 Segments', icon: Cpu, color: 'text-indigo-400' },
-          { name: '2. Churn Predictor', model: 'XGBoost (AUC 0.89)', status: '1,184 At Risk', icon: ShieldAlert, color: 'text-rose-400' },
-          { name: '3. Causal Impact', model: 'DoWhy Double-ML', status: '6 Drivers', icon: Flame, color: 'text-amber-400' },
-          { name: '4. Strategy Agent', model: 'Expected Value Tree', status: `${pendingIds.length} Formulated`, icon: Sparkles, color: 'text-cyan-400' },
-          { name: '5. Action Gatekeeper', model: 'Dry-run / Live Gate', status: state.mode === 'live' ? 'Live Armed' : 'Dry-run Safe', icon: Zap, color: 'text-emerald-400' },
-        ].map((ag) => {
-          const Icon = ag.icon
-          return (
-            <div key={ag.name} className="flex flex-col justify-between rounded-xl border border-line/80 bg-surface/80 p-3 shadow-xs hover:border-line-strong transition-all duration-150">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-fg-2 truncate">{ag.name}</span>
-                <Icon size={14} className={ag.color} />
-              </div>
-              <div className="mt-2">
-                <p className="text-xs font-bold text-fg tracking-tight">{ag.status}</p>
-                <p className="text-[10px] text-fg-2/70 truncate">{ag.model}</p>
-              </div>
+        {showAiRecommendations && topRecommendations.length > 0 && (
+          <div className="mt-5 pt-5 border-t border-white/10 space-y-3">
+            <h4 className="text-xs font-bold text-white uppercase tracking-wider">Priority AI Recommendations</h4>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {topRecommendations.map((rec) => (
+                <div key={rec.id} className="rounded-xl border border-white/10 bg-[#121633] p-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-white truncate">{rec.title}</span>
+                    <span className="text-[10px] font-bold text-emerald-400">{fmtMoney(rec.mrrRetained)}/mo</span>
+                  </div>
+                  <p className="text-[11px] text-[#8f9bc3] line-clamp-2">{rec.narrative}</p>
+                  <div className="pt-2 flex items-center justify-between text-[11px]">
+                    <span className="text-[#5e6b94]">{rec.confidence} confidence</span>
+                    <Link to="/recommendations" className="text-blue-400 hover:underline font-semibold">
+                      Review &rarr;
+                    </Link>
+                  </div>
+                </div>
+              ))}
             </div>
-          )
-        })}
-      </div>
-
-      {/* KPI Cards Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-6 md:grid-cols-12 gap-4">
-        <KpiCard
-          loading={loading}
-          label="Total MRR"
-          value={fmtMoney(headline.mrr)}
-          delta="+1.8%"
-          good
-          series={kpiTrends.mrr.series}
-          how="Sum of monthly recurring revenue across all 12,480 active subscriptions, from Stripe."
-        />
-        <KpiCard
-          loading={loading}
-          label="At-risk accounts"
-          value={fmtInt(headline.atRisk)}
-          delta="+6.2%"
-          good={false}
-          series={kpiTrends.atRisk.series}
-          how="Accounts with at least a 30% chance of cancelling in the next 90 days (medium or high risk)."
-        />
-        <KpiCard
-          loading={loading}
-          label="MRR at risk"
-          value={fmtMoney(headline.mrrAtRisk)}
-          delta="+4.9%"
-          good={false}
-          series={kpiTrends.mrrAtRisk.series}
-          how="Monthly revenue of each at-risk account multiplied by its chance of cancelling, then added up. Equals 6.1% of total MRR."
-        />
-        <KpiCard
-          loading={loading}
-          label="90-day churn"
-          value={`${headline.churn90}%`}
-          delta="+0.3 pts"
-          good={false}
-          series={kpiTrends.churn.series}
-          how="Share of today's accounts we expect to cancel within 90 days, based on the survival curve on the Churn Risk page."
-        />
-        <KpiCard
-          loading={loading}
-          tone="decision"
-          label="Pending approvals"
-          value={pendingIds.length}
-          sub={pendingIds.length ? 'Recommendations waiting for you' : "You're all caught up"}
-          to={pendingIds.length ? '/recommendations?tab=pending' : undefined}
-          how="Recommendations from the Strategy agent that need a human decision before anything is sent."
-        />
-        <KpiCard
-          loading={loading}
-          label="Actions executed (30d)"
-          value={headline.actionsExecuted30d}
-          sub={
-            <span>
-              93% success · <span className="num font-semibold text-emerald-400">$6.4k</span> retained
-            </span>
-          }
-          how="Approved actions that ran for real in the last 30 days. Dry runs are not counted."
-        />
-      </div>
-
-      {/* Main Grid: Decisions + Analytics */}
-      <div className="grid grid-cols-12 gap-5">
-        <Card className="col-span-12 lg:col-span-8">
-          <CardHeader
-            title="Needs your decision"
-            subtitle="Top pending recommendations, by estimated MRR retained"
-            right={
-              pendingIds.length > 0 && (
-                <Link to="/recommendations?tab=pending" className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline">
-                  See all {pendingIds.length} <ArrowRight size={12} aria-hidden />
-                </Link>
-              )
-            }
-          />
-          <div className="space-y-3 px-5 pb-5">
-            {loading ? (
-              [0, 1, 2].map((i) => <Skeleton key={i} className="h-[92px]" />)
-            ) : top.length ? (
-              top.map((r) => <RecommendationCard key={r.id} rec={r} compact />)
-            ) : (
-              <EmptyState
-                icon={<PartyPopper size={18} aria-hidden />}
-                title="No pending recommendations — you're all caught up"
-                body="The next analysis run is scheduled for 06:00 tomorrow. New recommendations will show up here."
-                action={
-                  <Button size="sm" variant="secondary" onClick={() => navigate('/actions')}>
-                    See what's running
-                  </Button>
-                }
-              />
-            )}
           </div>
-        </Card>
-
-        <Card className="col-span-12 lg:col-span-4">
-          <CardHeader title="Risk distribution" subtitle="All 12,480 accounts by chance of cancelling in 90 days" how="Each account gets a probability from the Churn Risk agent. High is 60% or more, medium 30–59%, low under 30%. Thresholds can be changed in Settings." />
-          <div className="px-5 pb-5">{loading ? <Skeleton className="h-52" /> : <RiskDistribution data={riskDistribution} />}</div>
-        </Card>
-
-        <Card className="col-span-12 lg:col-span-6">
-          <CardHeader
-            title="Segment health"
-            subtitle="At-risk accounts per segment, colored by segment risk level"
-            how="Segments come from the User Behavior agent. Bar length is the number of medium- or high-risk accounts. Risk level reflects the segment's share of at-risk accounts and recent trend."
-          />
-          <div className="px-3 pb-4">{loading ? <Skeleton className="mx-2 h-48" /> : <SegmentHealthBars data={[...segments].sort((a, b) => b.atRisk - a.atRisk)} onSelect={(id) => navigate(`/segments?segment=${id}`)} />}</div>
-        </Card>
-
-        <Card className="col-span-12 lg:col-span-6">
-          <CardHeader title="Anomaly alerts" subtitle="Unusual changes the agents spotted in the last run" />
-          <ul className="px-5 pb-4">
-          {anomalies.map((a) => {
-            const logRow = a.retryActionId ? state.log.find((l) => l.id === a.retryActionId) : undefined
-            const resolved = logRow && logRow.status === 'Executed'
-            const icon =
-              a.tone === 'good' || resolved ? (
-                <TrendingUp size={14} className="text-risk-low" />
-              ) : a.tone === 'failed' ? (
-                <XCircle size={14} className="text-risk-high" />
-              ) : a.tone === 'warn' ? (
-                <TriangleAlert size={14} className="text-risk-med" />
-              ) : (
-                <TrendingDown size={14} className="text-risk-high" />
-              )
-            return (
-              <li key={a.id} className="flex items-start gap-3 border-b border-line py-3 last:border-0">
-                <span className={cx('mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-raised')} aria-hidden>
-                  {icon}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-fg">{resolved ? 'Win-back offer resent successfully' : a.title}</p>
-                  <p className="mt-0.5 text-xs text-fg-2">{resolved ? '210 accounts reached after retry.' : a.detail}</p>
-                </div>
-                <div className="flex shrink-0 flex-col items-end gap-1">
-                  <span className="text-xs text-fg-2">{a.when}</span>
-                  {logRow ? (
-                    logRow.status === 'Failed' ? (
-                      <button type="button" onClick={() => retry(logRow.id)} className="text-xs font-semibold text-accent hover:underline">
-                        Retry
-                      </button>
-                    ) : logRow.status === 'Running' ? (
-                      <span className="text-xs text-fg-2">Retrying…</span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-xs text-risk-low">
-                        <CheckCircle2 size={12} aria-hidden /> Resolved
-                      </span>
-                    )
-                  ) : (
-                    a.link && (
-                      <Link to={a.link.to} className="text-xs font-semibold text-accent hover:underline">
-                        {a.link.label}
-                      </Link>
-                    )
-                  )}
-                </div>
-              </li>
-            )
-          })}
-        </ul>
-      </Card>
-
-      <Card className="col-span-12">
-        <CardHeader
-          title="Recent actions"
-          subtitle="What the Action agent ran, and early results"
-          right={
-            <Link to="/actions" className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline">
-              Open execution log <ArrowRight size={12} aria-hidden />
-            </Link>
-          }
-        />
-        <div className="pb-2">
-          <DataTable<ActionLogRow>
-            caption="Recent actions"
-            loading={loading}
-            rows={state.log.slice(0, 6)}
-            rowKey={(r) => r.id}
-            onRowClick={() => navigate('/actions')}
-            rowLabel={(r) => `${r.recommendation}, ${r.status}. Open execution log.`}
-            columns={[
-              { key: 'time', header: 'When', render: (r) => <span className="text-fg-2">{r.time}</span>, width: '120px' },
-              { key: 'rec', header: 'Action', render: (r) => <span className="font-medium">{r.recommendation}</span> },
-              { key: 'seg', header: 'Segment', render: (r) => <SegmentChip id={r.segment} /> },
-              { key: 'type', header: 'Type', render: (r) => <ActionTypeTag type={r.type} /> },
-              { key: 'status', header: 'Status', render: (r) => <StatusPill status={r.status} /> },
-              { key: 'acc', header: 'Accounts', align: 'right', render: (r) => fmtInt(r.accounts) },
-              { key: 'result', header: 'Early result', render: (r) => <span className={cx('text-xs', r.status === 'Failed' ? 'text-risk-high' : 'text-fg-2')}>{r.error ?? r.result}</span> },
-            ]}
-          />
-        </div>
-      </Card>
+        )}
       </div>
     </div>
   )
