@@ -1,185 +1,246 @@
 import { Link, useParams } from 'react-router'
-import { ArrowLeft, CreditCard, LifeBuoy, MousePointerClick, SearchX, Smile, TriangleAlert } from 'lucide-react'
-import { accountById, accounts, accountSurvival, levelFor, recommendationById, segmentById, type TimelineEvent } from '@/data/mock'
+import {
+  ArrowLeft,
+  CreditCard,
+  LifeBuoy,
+  MousePointerClick,
+  SearchX,
+  Smile,
+  TriangleAlert,
+} from 'lucide-react'
+import {
+  accountById,
+  accountSurvival,
+  levelFor,
+  recommendationById,
+  segmentById,
+  type TimelineEvent,
+} from '@/data/mock'
 import { fmtMoney } from '@/lib/format'
+import { useCustomerDetail } from '@/lib/hooks'
 import { useApp } from '@/state/AppState'
 import { AccountSurvival } from '@/components/charts'
-import { ActionTypeTag, Card, CardHeader, EmptyState, RiskBadge, SegmentChip, StatusPill, cx } from '@/components/ui'
+import {
+  EmptyState,
+  RiskBadge,
+  SegmentChip,
+  Skeleton,
+  StatusPill,
+  cx,
+} from '@/components/ui'
 
-const kindIcon: Record<TimelineEvent['kind'], typeof CreditCard> = { usage: MousePointerClick, payment: CreditCard, support: LifeBuoy, csat: Smile }
-const kindLabel: Record<TimelineEvent['kind'], string> = { usage: 'Usage', payment: 'Payment', support: 'Support', csat: 'CSAT' }
+const kindIcon: Record<TimelineEvent['kind'], typeof CreditCard> = {
+  usage: MousePointerClick,
+  payment: CreditCard,
+  support: LifeBuoy,
+  csat: Smile,
+}
+const kindLabel: Record<TimelineEvent['kind'], string> = {
+  usage: 'Product Usage',
+  payment: 'Billing & Payment',
+  support: 'Support Case',
+  csat: 'Customer CSAT',
+}
 
 export default function CustomerDetail() {
   const { id } = useParams()
   const { state } = useApp()
-  const a = id ? accountById[id] : undefined
+  const { data: liveDetail, loading } = useCustomerDetail(id ?? '')
+  const mockAcc = id ? accountById[id] : undefined
 
-  if (!a) {
+  if (loading && !mockAcc) {
     return (
-      <Card className="col-span-12">
-        <EmptyState
-          icon={<SearchX size={18} aria-hidden />}
-          title={`We couldn't find account ${id ?? ''}`}
-          body="It may have been merged or removed in the latest data sync."
-          action={
-            <Link to="/churn-risk" className="text-xs font-semibold text-accent hover:underline">
-              Back to Churn Risk
-            </Link>
-          }
-        />
-      </Card>
+      <div className="col-span-12 space-y-6">
+        <Skeleton className="h-24 rounded-2xl" />
+        <Skeleton className="h-72 rounded-2xl" />
+      </div>
     )
   }
 
-  const seg = segmentById[a.segment]
-  const level = levelFor(a.risk)
-  const similar = accounts.filter((x) => x.segment === a.segment && x.id !== a.id)
-  const touched = state.log.filter((l) => l.segment === a.segment)
+  if (!liveDetail && !mockAcc) {
+    return (
+      <div className="col-span-12 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-8 text-center">
+        <EmptyState
+          icon={<SearchX size={20} aria-hidden />}
+          title={`Account ${id ?? ''} not found`}
+          body="This customer may not exist in the active cohort."
+          action={
+            <Link to="/churn-risk" className="text-xs font-semibold text-blue-400 hover:underline">
+              &larr; Back to Churn Risk Roster
+            </Link>
+          }
+        />
+      </div>
+    )
+  }
+
+  const cid = liveDetail?.customer_id ?? mockAcc!.id
+  const cname = liveDetail?.name ?? mockAcc!.name
+  const segLabel = liveDetail?.segment_label ?? segmentById[mockAcc!.segment].name
+  const plan = liveDetail?.plan ?? mockAcc!.plan
+  const tenureMonths = liveDetail?.tenure_months ?? mockAcc!.tenureMonths
+  const mrr = liveDetail?.mrr ?? mockAcc!.mrr
+  const riskPct = liveDetail ? Math.round(liveDetail.risk_score * 100) : mockAcc!.risk
+  const days = liveDetail?.days ?? mockAcc!.days
+  const daysLo = liveDetail?.days_lo ?? mockAcc!.daysLo
+  const daysHi = liveDetail?.days_hi ?? mockAcc!.daysHi
+  const reason = liveDetail?.reason ?? mockAcc!.reason
+  const drivers = liveDetail?.drivers?.length ? liveDetail.drivers : mockAcc?.drivers ?? []
+  const level = levelFor(riskPct)
+
+  const timeline: TimelineEvent[] = (liveDetail?.timeline as any) ?? mockAcc?.timeline ?? []
+  const survivalData = liveDetail?.survival_curve?.length
+    ? liveDetail.survival_curve.map((pt) => ({ ...pt, segment: pt.account }))
+    : mockAcc
+    ? accountSurvival(mockAcc)
+    : Array.from({ length: 13 }, (_, i) => ({ day: i * 10, account: Math.max(20, 100 - i * 4), segment: Math.max(40, 100 - i * 2.5) }))
+
+  const recs = liveDetail?.recommendations ?? (mockAcc?.recs ?? []).map((rid) => ({
+    recommendation_id: rid,
+    action_type: recommendationById[rid]?.type ?? 'Targeted email',
+    justification: recommendationById[rid]?.title ?? rid,
+    status: state.recs[rid]?.status ?? 'pending',
+  }))
 
   return (
-    <>
-      <div className="col-span-12">
-        <Link to="/churn-risk" className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-2 hover:text-fg">
-          <ArrowLeft size={14} aria-hidden /> Churn Risk
+    <div className="col-span-12 space-y-6">
+      <div className="pb-1">
+        <Link
+          to="/churn-risk"
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#8f9bc3] hover:text-white transition-colors mb-3"
+        >
+          <ArrowLeft size={13} />
+          <span>Back to Churn Risk Roster</span>
         </Link>
-        <div className="mt-3 flex items-end justify-between gap-6">
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <p className="font-mono text-xs text-fg-2">{a.id}</p>
-            <h1 className="mt-1 text-xl font-semibold tracking-tight text-fg">{a.name}</h1>
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-fg-2">
-              <SegmentChip id={a.segment} />
-              <span>{a.plan} plan</span>
-              <span aria-hidden>·</span>
-              <span>{a.tenureMonths} months as a customer</span>
-              <span aria-hidden>·</span>
-              <span className="num font-medium text-fg">{fmtMoney(a.mrr)} MRR</span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-xs text-[#00e5ff]">{cid}</span>
+              <h1 className="text-2xl font-bold tracking-tight text-white">{cname}</h1>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-[#8f9bc3]">
+              <SegmentChip id={segLabel} />
+              <span>{plan} Plan</span>
+              <span className="text-[#5e6b94]">&bull;</span>
+              <span>{tenureMonths} Months Tenure</span>
+              <span className="text-[#5e6b94]">&bull;</span>
+              <span className="font-bold text-white">{fmtMoney(mrr)} MRR</span>
             </div>
           </div>
         </div>
       </div>
 
-      <Card className="col-span-5">
-        <CardHeader title="Churn risk" subtitle="From the Churn Risk agent, last run" how="The chance this account cancels within 90 days, with a best guess of when. The range covers the likely timing about 8 times out of 10." />
-        <div className="space-y-5 px-5 pb-5">
+      <div className="grid grid-cols-12 gap-6">
+        <div className="col-span-12 lg:col-span-5 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm space-y-5">
+          <div className="pb-3 border-b border-white/10">
+            <h2 className="text-base font-bold text-white tracking-tight">Predicted Churn Exposure</h2>
+            <p className="text-xs text-[#8f9bc3] mt-0.5">Live Cox PH + GBM cancellation estimate</p>
+          </div>
+
           <div className="flex items-end gap-6">
             <div>
-              <p className={cx('num text-2xl font-semibold', level === 'High' ? 'text-risk-high' : 'text-risk-med')}>{a.risk}%</p>
+              <span className={cx('text-3xl font-bold block', level === 'High' ? 'text-rose-400' : 'text-amber-400')}>
+                {riskPct}%
+              </span>
               <RiskBadge level={level} className="mt-1" />
             </div>
             <div>
-              <p className="num text-2xl font-semibold text-fg">~{a.days} days</p>
-              <p className="num text-xs text-fg-2">
-                likely between {a.daysLo} and {a.daysHi} days
-              </p>
+              <span className="text-2xl font-bold text-white block">~{days} days</span>
+              <span className="text-xs text-[#8f9bc3]">likely within {daysLo}–{daysHi} days</span>
             </div>
           </div>
-          <div>
-            <p className="mb-2 text-xs font-semibold text-fg-2">Main reason: {a.reason}</p>
-            <ul className="space-y-1.5">
-              {a.drivers.map((d) => (
-                <li key={d} className="flex items-start gap-2 text-sm text-fg">
-                  <TriangleAlert size={14} className="mt-0.5 shrink-0 text-risk-med" aria-hidden />
-                  {d}
+
+          <div className="pt-3 border-t border-white/5">
+            <span className="text-xs font-bold text-white block mb-2">Primary Churn Driver: {reason}</span>
+            <ul className="space-y-2">
+              {drivers.map((d) => (
+                <li key={d} className="flex items-start gap-2.5 text-xs text-[#8f9bc3] rounded-lg bg-[#121633] p-2.5 border border-white/5">
+                  <TriangleAlert size={14} className="shrink-0 text-amber-400 mt-0.5" />
+                  <span className="text-white/90">{d}</span>
                 </li>
               ))}
             </ul>
           </div>
         </div>
-      </Card>
 
-      <Card className="col-span-7">
-        <CardHeader title="Chance of staying subscribed" subtitle={`This account vs. the ${seg.name} average`} />
-        <div className="px-5 pb-3">
-          <AccountSurvival data={accountSurvival(a)} color={seg.color} segmentName={seg.name} />
-          <div className="mt-2 flex gap-5 text-xs text-fg-2">
-            <span className="flex items-center gap-2">
-              <span className="h-0.5 w-5 bg-risk-high" aria-hidden /> This account
-            </span>
-            <span className="flex items-center gap-2">
-              <span className="h-0 w-5 border-t-2 border-dashed" style={{ borderColor: seg.color }} aria-hidden /> {seg.name} average
-            </span>
+        <div className="col-span-12 lg:col-span-7 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm">
+          <div className="pb-3 border-b border-white/10">
+            <h2 className="text-base font-bold text-white tracking-tight">Account Retention Trajectory</h2>
+            <p className="text-xs text-[#8f9bc3] mt-0.5">Survival projection across the next 120 days</p>
+          </div>
+
+          <div className="mt-4">
+            <AccountSurvival data={survivalData} color="#3b82f6" segmentName={segLabel} />
           </div>
         </div>
-      </Card>
+      </div>
 
-      <Card className="col-span-7">
-        <CardHeader title="Activity timeline" subtitle="Usage, payments, support and satisfaction, newest first" />
-        <ol className="relative px-5 pb-5">
-          {a.timeline.map((e, i) => {
-            const Icon = kindIcon[e.kind]
-            return (
-              <li key={i} className="relative flex gap-4 pb-4 last:pb-0">
-                {i < a.timeline.length - 1 && <span className="absolute top-8 bottom-0 left-[15px] w-px bg-line" aria-hidden />}
-                <span className={cx('relative inline-flex size-8 shrink-0 items-center justify-center rounded-full border', e.tone === 'bad' ? 'border-risk-high/40 bg-risk-high/10 text-risk-high' : e.tone === 'good' ? 'border-risk-low/40 bg-risk-low/10 text-risk-low' : 'border-line bg-raised text-fg-2')}>
-                  <Icon size={14} aria-hidden />
-                </span>
-                <div className="pt-1">
-                  <p className="text-sm text-fg">{e.text}</p>
-                  <p className="text-xs text-fg-2">
-                    {kindLabel[e.kind]} · {e.date}
-                  </p>
-                </div>
-              </li>
-            )
-          })}
-        </ol>
-      </Card>
+      <div className="grid grid-cols-12 gap-6">
+        <div className="col-span-12 lg:col-span-7 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm">
+          <div className="pb-3 border-b border-white/10">
+            <h2 className="text-base font-bold text-white tracking-tight">Customer Live Event Timeline</h2>
+            <p className="text-xs text-[#8f9bc3] mt-0.5">Persisted usage sessions, billing events, and support cases</p>
+          </div>
 
-      <div className="col-span-5 space-y-6">
-        <Card>
-          <CardHeader title="Recommendations and actions that touched this account" />
-          <ul className="space-y-2 px-5 pb-5">
-            {a.recs.map((rid) => {
-              const r = recommendationById[rid]
-              const st = state.recs[rid].status
-              return (
-                <li key={rid}>
-                  <Link to={`/recommendations?tab=${st}&expand=${rid}`} className="block rounded-md border border-line p-3 hover:border-line-strong">
-                    <span className="flex items-center gap-2">
-                      <span className="font-mono text-xs text-fg-2">{rid}</span>
-                      <ActionTypeTag type={r.type} />
-                      <StatusPill status={st === 'pending' ? 'Pending' : st === 'approved' ? 'Approved' : 'Rejected'} />
+          <ol className="mt-4 space-y-4">
+            {timeline.length > 0 ? (
+              timeline.map((e, i) => {
+                const Icon = kindIcon[e.kind] ?? MousePointerClick
+                return (
+                  <li key={i} className="flex items-start gap-3 text-xs">
+                    <span
+                      className={cx(
+                        'size-8 rounded-xl shrink-0 flex items-center justify-center border',
+                        e.tone === 'bad'
+                          ? 'border-rose-500/30 bg-rose-500/10 text-rose-400'
+                          : e.tone === 'good'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                          : 'border-white/10 bg-[#121633] text-blue-400',
+                      )}
+                    >
+                      <Icon size={14} />
                     </span>
-                    <span className="mt-2 block text-sm font-medium text-fg">{r.title}</span>
-                  </Link>
-                </li>
-              )
-            })}
-            {touched.slice(0, 2).map((l) => (
-              <li key={l.id} className="rounded-md border border-line p-3">
-                <span className="flex items-center gap-2">
-                  <ActionTypeTag type={l.type} />
-                  <StatusPill status={l.status} />
-                  <span className="ml-auto text-xs text-fg-2">{l.time}</span>
-                </span>
-                <span className="mt-2 block text-sm font-medium text-fg">{l.recommendation}</span>
+                    <div className="flex-1 min-w-0">
+                      <p className="font-semibold text-white">{e.text}</p>
+                      <p className="text-[11px] text-[#8f9bc3] mt-0.5">
+                        {kindLabel[e.kind] ?? 'Event'} &bull; {e.date}
+                      </p>
+                    </div>
+                  </li>
+                )
+              })
+            ) : (
+              <li className="text-xs text-[#8f9bc3]">No live simulated events recorded for this account yet.</li>
+            )}
+          </ol>
+        </div>
+
+        <div className="col-span-12 lg:col-span-5 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm">
+          <h3 className="text-sm font-bold text-white pb-3 border-b border-white/10">
+            Formulated Retention Interventions
+          </h3>
+          <ul className="mt-3 space-y-2">
+            {recs.map((r) => (
+              <li key={r.recommendation_id}>
+                <Link
+                  to="/recommendations"
+                  className="block rounded-xl border border-white/10 bg-[#121633] p-3 hover:border-blue-500/40 transition-colors"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-[10px] text-[#00e5ff]">{r.recommendation_id}</span>
+                    <StatusPill status={r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : 'Pending'} />
+                  </div>
+                  <p className="mt-1.5 text-xs font-semibold text-white line-clamp-2">{r.justification}</p>
+                </Link>
               </li>
             ))}
-            {!a.recs.length && !touched.length && <li className="text-sm text-fg-2">No recommendations or actions yet.</li>}
-          </ul>
-        </Card>
-
-        <Card>
-          <CardHeader title="Similar accounts" subtitle={`Other at-risk ${seg.name} accounts`} />
-          <ul className="px-2 pb-3">
-            {similar.length ? (
-              similar.map((s) => (
-                <li key={s.id}>
-                  <Link to={`/accounts/${s.id}`} className="flex items-center gap-3 rounded-md px-3 py-2.5 hover:bg-raised/60">
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium text-fg">{s.name}</span>
-                      <span className="font-mono text-xs text-fg-2">{s.id}</span>
-                    </span>
-                    <RiskBadge level={levelFor(s.risk)} value={s.risk} />
-                  </Link>
-                </li>
-              ))
-            ) : (
-              <li className="px-3 py-2 text-sm text-fg-2">No other at-risk accounts from this segment in the sample.</li>
+            {recs.length === 0 && (
+              <li className="text-xs text-[#8f9bc3]">No active recommendations targeting this customer.</li>
             )}
           </ul>
-        </Card>
+        </div>
       </div>
-    </>
+    </div>
   )
 }
