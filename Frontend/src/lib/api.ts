@@ -26,6 +26,7 @@ export interface OverviewData {
   churn_90: number
   pending_approvals: number
   actions_executed_30d: number
+  live_event_count?: number
   last_run: string | null
   mode: string
   risk_distribution: { level: RiskLevel; accounts: number; range: string }[]
