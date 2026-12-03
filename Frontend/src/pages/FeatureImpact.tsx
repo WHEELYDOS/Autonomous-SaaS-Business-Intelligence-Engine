@@ -1,135 +1,476 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
-import { ArrowRight, Lightbulb, ThumbsDown, ThumbsUp } from 'lucide-react'
-import { featureAssumptions, features, recommendations, segmentById } from '@/data/mock'
+import {
+  AlertTriangle,
+  ArrowRight,
+  ArrowUpRight,
+  CheckCircle2,
+  DollarSign,
+  Sparkles,
+  Zap,
+} from 'lucide-react'
+import { features as mockFeatures, recommendations as mockRecs } from '@/data/mock'
+import { api, type Feature as ApiFeature, type Recommendation as ApiRec } from '@/lib/api'
 import { fmtInt, fmtPts, fmtRange } from '@/lib/format'
 import { useApp } from '@/state/AppState'
 import { ForestPlot, NaiveVsCausalBars } from '@/components/charts'
-import { Accordion, Card, CardHeader, PageHeader, SegmentChip, Skeleton, cx } from '@/components/ui'
+import { SegmentChip, Skeleton, cx } from '@/components/ui'
 
 export default function FeatureImpact() {
-  const { state } = useApp()
+  const { realtime } = useApp()
   const [params, setParams] = useSearchParams()
-  const loading = state.lastRun.loading
-  const selectedId = params.get('feature') ?? 'scheduled-reports'
-  const f = features.find((x) => x.id === selectedId) ?? features[0]
-  const linked = recommendations.filter((r) => r.featureId === f.id)
-  const promote = features.filter((x) => x.significant)
-  const skip = features.filter((x) => !x.significant)
+  const [liveFeatures, setLiveFeatures] = useState<ApiFeature[] | null>(null)
+  const [liveRecs, setLiveRecs] = useState<ApiRec[]>([])
+  const [loading, setLoading] = useState(true)
+  const lastFeatureRunRef = useRef<string | null>(null)
+
+  const [viewMode, setViewMode] = useState<'cards' | 'forest'>('cards')
+  const [filterType, setFilterType] = useState<'all' | 'proven' | 'confounded'>('all')
+
+  const loadFeatures = async () => {
+    try {
+      const [feats, recs] = await Promise.all([api.features(), api.recommendations()])
+      setLiveFeatures(feats)
+      setLiveRecs(recs)
+    } catch {
+      /* fallback to mock */
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadFeatures()
+  }, [])
+
+  // Only refresh when Feature Analysis Agent actually finds sufficient evidence & updates
+  useEffect(() => {
+    const featAgent = realtime?.agents?.find((a) => a.name === 'Feature Analysis Agent')
+    if (featAgent?.last_run && featAgent.last_run !== lastFeatureRunRef.current) {
+      lastFeatureRunRef.current = featAgent.last_run
+      loadFeatures()
+    }
+  }, [realtime])
+
+  const allFeatures = useMemo(() => {
+    if (liveFeatures && liveFeatures.length > 0) {
+      return liveFeatures.map((x) => ({
+        id: x.id,
+        name: x.name,
+        lift: Math.abs(x.lift),
+        lo: Math.min(Math.abs(x.lo), Math.abs(x.hi)),
+        hi: Math.max(Math.abs(x.lo), Math.abs(x.hi)),
+        naive: x.naive,
+        significant: x.significant,
+        sampleSize: x.sample_size,
+        adoption: x.adoption ?? 'Live Telemetry',
+        responding: x.responding ?? [],
+        explanation: x.explanation,
+      }))
+    }
+    return mockFeatures
+  }, [liveFeatures])
+
+  const selectedId = params.get('feature') ?? allFeatures[0]?.id ?? 'scheduled-reports'
+  const f = allFeatures.find((x) => x.id === selectedId) ?? allFeatures[0]
+  const promote = allFeatures.filter((x) => x.significant)
+  const skip = allFeatures.filter((x) => !x.significant)
+
+  const displayedFeatures = allFeatures.filter((item) => {
+    if (filterType === 'proven') return item.significant
+    if (filterType === 'confounded') return !item.significant
+    return true
+  })
+
+  const topDriver = promote[0] ?? allFeatures[0]
+  const biggestTrap = useMemo(() => {
+    return [...allFeatures].sort((a, b) => (b.naive - b.lift) - (a.naive - a.lift))[0] ?? allFeatures[0]
+  }, [allFeatures])
+
+  const linkedRecs = liveRecs.length > 0 ? liveRecs : mockRecs
 
   return (
-    <>
-      <PageHeader title="Feature Impact" description="Which features actually keep customers, not just which ones engaged customers happen to use." agent="Causal Feature Impact agent" agentStatus={`Completed ${state.lastRun.label}`} />
-
-      <Card className="col-span-8">
-        <CardHeader
-          title="Effect of each feature on 90-day retention"
-          subtitle="Extra accounts out of 100 that stay because they use the feature. Select a row for details."
-          how="Each dot is our best estimate. The line shows the likely range. If the line crosses the zero line, we can't rule out that the feature has no effect."
-        />
-        <div className="px-3 pb-5">{loading ? <Skeleton className="mx-2 h-[380px]" /> : <ForestPlot data={features} selected={f.id} onSelect={(id) => setParams({ feature: id }, { replace: true })} />}</div>
-      </Card>
-
-      <Card className="col-span-4">
-        <CardHeader title={f.name} subtitle={f.significant ? 'Reliable effect' : 'No reliable effect'} />
-        <div className="space-y-5 px-5 pb-5">
-          <div>
-            <p className={cx('num text-2xl font-semibold', f.significant ? 'text-fg' : 'text-fg-2')}>{fmtPts(f.lift)}</p>
-            <p className="num text-xs text-fg-2">Likely range {fmtRange(f.lo, f.hi)} pts on 90-day retention</p>
+    <div className="col-span-12 space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-1">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-xl font-bold tracking-tight text-white">Causal Feature Impact Analysis</h1>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-blue-400 border border-blue-500/20">
+              <span className="size-1.5 rounded-full bg-blue-400" />
+              DoubleML LinearDML
+            </span>
+            <span className="text-[11px] font-mono text-[#8f9bc3] bg-[#161c3d] px-2.5 py-0.5 rounded-full border border-white/10">
+              Evidence Buffer: {realtime?.causal_evidence_pending ?? 0}/{realtime?.causal_evidence_threshold ?? 12} obs
+            </span>
           </div>
-          <p className="text-sm leading-6 text-fg-2">{f.explanation}</p>
-          <dl className="num divide-y divide-line rounded-md border border-line text-sm">
-            {[
-              ['Accounts studied', fmtInt(f.sampleSize)],
-              ['Current adoption', f.adoption],
-              ['Simple comparison', `+${f.naive} pts`],
-            ].map(([k, v]) => (
-              <div key={k} className="flex justify-between gap-3 px-3 py-2">
-                <dt className="text-fg-2">{k}</dt>
-                <dd className="text-right font-medium text-fg">{v}</dd>
-              </div>
-            ))}
-          </dl>
+          <p className="mt-1 text-xs text-[#8f9bc3]">
+            Isolates true causal retention drivers when sufficient new observations accumulate — never guessing from correlation alone.
+          </p>
+        </div>
+
+        <Link
+          to="/recommendations"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-blue-500/30 bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-md shadow-blue-600/30 hover:bg-blue-500 transition-colors"
+        >
+          <Zap size={13} />
+          <span>Review Linked Actions</span>
+        </Link>
+      </div>
+
+      {/* 4 Insight KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <Sparkles size={14} className="text-emerald-400" />
+              <span className="text-xs font-semibold text-white/90">#1 Retention Driver</span>
+            </div>
+            <ArrowUpRight size={14} className="text-emerald-400" />
+          </div>
+          <div className="mt-3">
+            <span className="text-lg font-bold tracking-tight text-white truncate block">
+              {topDriver?.name}
+            </span>
+          </div>
+          <div className="mt-2 flex items-center justify-between text-xs">
+            <span className="font-semibold text-emerald-400">{fmtPts(topDriver?.lift ?? 0)} Causal Lift</span>
+            <span className="text-[#8f9bc3]">{fmtInt(topDriver?.sampleSize ?? 7043)} samples</span>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <AlertTriangle size={14} className="text-amber-400" />
+              <span className="text-xs font-semibold text-white/90">Correlation Trap</span>
+            </div>
+            <span className="text-[10px] font-bold text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">
+              Confounded
+            </span>
+          </div>
+          <div className="mt-3">
+            <span className="text-lg font-bold tracking-tight text-white truncate block">
+              {biggestTrap?.name}
+            </span>
+          </div>
+          <div className="mt-2 flex items-center justify-between text-xs">
+            <span className="text-rose-400 font-semibold">
+              {((biggestTrap?.naive ?? 0) - (biggestTrap?.lift ?? 0)).toFixed(1)} pt Bias Gap
+            </span>
+            <span className="text-[#8f9bc3]">Naive vs DML</span>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <DollarSign size={14} className="text-blue-400" />
+              <span className="text-xs font-semibold text-white/90">Verified Drivers</span>
+            </div>
+            <ArrowUpRight size={14} className="text-emerald-400" />
+          </div>
+          <div className="mt-3">
+            <span className="text-xl font-bold tracking-tight text-white">{promote.length} Proven Levers</span>
+          </div>
+          <div className="mt-2 flex items-center justify-between text-xs">
+            <span className="text-emerald-400 font-semibold">p &lt; 0.05 Significant</span>
+            <span className="text-[#8f9bc3]">Safe to promote</span>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm">
+          <div className="flex items-center justify-between text-[#8f9bc3]">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 size={14} className="text-blue-400" />
+              <span className="text-xs font-semibold text-white/90">Causal Precision</span>
+            </div>
+            <span className="text-[10px] font-mono text-[#00e5ff]">DoubleML</span>
+          </div>
+          <div className="mt-3">
+            <span className="text-xl font-bold tracking-tight text-white">
+              {promote.length} of {allFeatures.length} Actionable
+            </span>
+          </div>
+          <div className="mt-2 flex items-center justify-between text-xs">
+            <span className="text-blue-400 font-semibold">{Math.round((promote.length / Math.max(1, allFeatures.length)) * 100)}% Signal</span>
+            <span className="text-[#8f9bc3]">{skip.length} Non-significant</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Two-Column Split Layout */}
+      <div className="grid grid-cols-12 gap-6">
+        <div className="col-span-12 lg:col-span-8 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm flex flex-col justify-between">
           <div>
-            <p className="mb-2 text-xs font-semibold text-fg-2">Most responsive segments</p>
-            {f.responding.length ? (
-              <div className="flex flex-wrap gap-2">
-                {f.responding.map((s) => (
-                  <SegmentChip key={s} id={s} />
-                ))}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-white/10">
+              <div>
+                <h2 className="text-base font-bold text-white tracking-tight">Feature Retention Impact Ranking</h2>
+                <p className="text-xs text-[#8f9bc3] mt-0.5">
+                  Evaluates true retention lift after controlling for confounders.
+                </p>
+              </div>
+
+              <div className="inline-flex rounded-xl bg-[#202752] p-1 border border-white/5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('cards')}
+                  className={cx(
+                    'px-3 py-1 rounded-lg font-semibold transition-all cursor-pointer',
+                    viewMode === 'cards' ? 'bg-white text-slate-900 shadow-xs' : 'text-[#8f9bc3] hover:text-white',
+                  )}
+                >
+                  Executive Cards
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('forest')}
+                  className={cx(
+                    'px-3 py-1 rounded-lg font-semibold transition-all cursor-pointer',
+                    viewMode === 'forest' ? 'bg-white text-slate-900 shadow-xs' : 'text-[#8f9bc3] hover:text-white',
+                  )}
+                >
+                  Statistical Forest Plot
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFilterType('all')}
+                className={cx(
+                  'rounded-lg px-3 py-1 text-xs font-semibold transition-all cursor-pointer',
+                  filterType === 'all' ? 'bg-blue-600 text-white shadow-xs' : 'border border-white/10 bg-[#202752] text-[#8f9bc3] hover:text-white',
+                )}
+              >
+                All Features ({allFeatures.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterType('proven')}
+                className={cx(
+                  'rounded-lg px-3 py-1 text-xs font-semibold transition-all cursor-pointer',
+                  filterType === 'proven' ? 'bg-emerald-600 text-white shadow-xs' : 'border border-white/10 bg-[#202752] text-emerald-400 hover:text-white',
+                )}
+              >
+                Proven Causal Drivers ({promote.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterType('confounded')}
+                className={cx(
+                  'rounded-lg px-3 py-1 text-xs font-semibold transition-all cursor-pointer',
+                  filterType === 'confounded' ? 'bg-amber-600 text-white shadow-xs' : 'border border-white/10 bg-[#202752] text-amber-400 hover:text-white',
+                )}
+              >
+                Non-Significant / Confounded ({skip.length})
+              </button>
+            </div>
+
+            {viewMode === 'cards' ? (
+              <div className="mt-5 space-y-3 max-h-[520px] overflow-y-auto pr-1">
+                {loading ? (
+                  [0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-20 rounded-xl" />)
+                ) : (
+                  displayedFeatures.map((item, idx) => {
+                    const isSelected = item.id === f?.id
+                    const isPositive = item.significant
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => setParams({ feature: item.id }, { replace: true })}
+                        className={cx(
+                          'rounded-xl border p-4 transition-all duration-200 cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-4',
+                          isSelected
+                            ? 'border-blue-500/80 bg-[#1e254e] shadow-md shadow-blue-500/10'
+                            : 'border-white/5 bg-[#121633] hover:border-white/20 hover:bg-[#151b3b]',
+                        )}
+                      >
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div
+                            className={cx(
+                              'size-9 rounded-xl flex items-center justify-center shrink-0 font-bold text-xs border',
+                              isPositive
+                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                : 'border-white/10 bg-white/5 text-[#8f9bc3]',
+                            )}
+                          >
+                            {String(idx + 1).padStart(2, '0')}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-bold text-white truncate">{item.name}</span>
+                              <span
+                                className={cx(
+                                  'rounded-md px-1.5 py-0.2 text-[10px] font-bold',
+                                  isPositive
+                                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                    : 'bg-white/10 text-[#8f9bc3] border border-white/10',
+                                )}
+                              >
+                                {isPositive ? 'PROMOTE' : 'SKIP PRIORITY'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#8f9bc3] truncate mt-0.5 max-w-md">{item.explanation}</p>
+                          </div>
+                        </div>
+
+                        <div className="flex sm:flex-col items-end justify-between sm:justify-center shrink-0">
+                          <span className={cx('text-sm font-bold', isPositive ? 'text-emerald-400' : 'text-white/80')}>
+                            {fmtPts(item.lift)} Lift
+                          </span>
+                          <span className="text-[10px] text-[#5e6b94]">Range: {fmtRange(item.lo, item.hi)} pts</span>
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
               </div>
             ) : (
-              <p className="text-xs text-fg-2">None stand out.</p>
+              <div className="mt-5">
+                {loading ? (
+                  <Skeleton className="h-[360px] rounded-xl" />
+                ) : (
+                  <ForestPlot
+                    data={allFeatures as any}
+                    selected={f?.id}
+                    onSelect={(id) => setParams({ feature: id }, { replace: true })}
+                  />
+                )}
+              </div>
             )}
           </div>
-          {linked.map((r) => (
-            <Link key={r.id} to={`/recommendations?tab=${state.recs[r.id].status}&expand=${r.id}`} className="flex items-center gap-3 rounded-md border border-accent/30 bg-accent/8 p-3 hover:border-accent/60">
-              <Lightbulb size={16} className="shrink-0 text-accent" aria-hidden />
-              <span className="min-w-0 flex-1">
-                <span className="block text-xs text-fg-2">Recommendation {r.id} · {segmentById[r.segment].name}</span>
-                <span className="block truncate text-sm font-medium text-fg">{r.title}</span>
-              </span>
-              <ArrowRight size={14} className="text-accent" aria-hidden />
-            </Link>
-          ))}
-        </div>
-      </Card>
 
-      <Card className="col-span-12">
-        <CardHeader
-          title="Looks important vs. actually matters"
-          subtitle="Simple comparison of users and non-users, next to the real effect after adjusting for who uses each feature"
-          how="The simple comparison just compares retention of users and non-users. The real effect compares users with similar non-users, removing the advantage engaged accounts already had."
-        />
-        <div className="px-5 pb-5">
-          <p className="mb-5 flex items-start gap-2 rounded-md border border-line bg-raised/60 px-3 py-2.5 text-sm text-fg">
-            <Lightbulb size={16} className="mt-0.5 shrink-0 text-risk-med" aria-hidden />
-            <span>
-              <span className="font-semibold">Saved Dashboards looks most important (+11.3) but its real effect is small (+2.1).</span>
-              <span className="text-fg-2"> Engaged accounts save dashboards; saving them doesn't make accounts stay. Promote Scheduled Reports instead.</span>
+          <div className="mt-5 pt-3 border-t border-white/5 flex items-center justify-between text-xs text-[#8f9bc3]">
+            <span>Click any feature card to inspect causal diagnostics</span>
+            <span className="text-blue-400 font-medium">95% statistical confidence intervals</span>
+          </div>
+        </div>
+
+        {/* Right Column Inspector */}
+        {f && (
+          <div className="col-span-12 lg:col-span-4 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm flex flex-col justify-between">
+            <div className="space-y-4">
+              <div className="pb-3 border-b border-white/10 flex items-center justify-between">
+                <div className="min-w-0">
+                  <span className="text-[10px] font-mono text-[#00e5ff] uppercase block">Selected Feature</span>
+                  <h2 className="text-base font-bold text-white truncate">{f.name}</h2>
+                </div>
+                <span
+                  className={cx(
+                    'rounded-lg px-2.5 py-0.5 text-[11px] font-bold shrink-0',
+                    f.significant
+                      ? 'border border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                      : 'border border-amber-500/30 bg-amber-500/15 text-amber-300',
+                  )}
+                >
+                  {f.significant ? 'Proven Driver' : 'Confounded'}
+                </span>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-[#121633] p-4">
+                <span className="text-[10px] text-[#8f9bc3] uppercase tracking-wider block">True Causal Effect Magnitude</span>
+                <div className="flex items-baseline gap-2 mt-1">
+                  <span className={cx('text-3xl font-extrabold', f.significant ? 'text-emerald-400' : 'text-white')}>
+                    {fmtPts(f.lift)}
+                  </span>
+                  <span className="text-xs text-[#8f9bc3]">retention impact</span>
+                </div>
+                <span className="text-[11px] text-[#5e6b94] block mt-1">
+                  95% CI: <strong className="text-white">{fmtRange(f.lo, f.hi)} pts</strong>
+                </span>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-[#121633] p-4 space-y-2.5">
+                <span className="text-[10px] text-[#8f9bc3] uppercase tracking-wider block">
+                  Naive Correlation vs True Causation
+                </span>
+                <div className="space-y-2 text-xs">
+                  <div>
+                    <div className="flex justify-between text-[#8f9bc3] mb-1">
+                      <span>Naive Comparison</span>
+                      <span className="font-bold text-white">+{f.naive} pts</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                      <div className="h-full bg-slate-400 rounded-full" style={{ width: `${Math.min(100, Math.max(10, f.naive * 4))}%` }} />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-[#8f9bc3] mb-1">
+                      <span>DoubleML Causal Estimate</span>
+                      <span className={cx('font-bold', f.significant ? 'text-emerald-400' : 'text-white')}>
+                        {fmtPts(f.lift)}
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className={cx('h-full rounded-full', f.significant ? 'bg-emerald-400' : 'bg-blue-400')}
+                        style={{ width: `${Math.min(100, Math.max(10, f.lift * 4))}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+                <p className="text-[11px] text-[#8f9bc3] pt-2 border-t border-white/5 leading-relaxed">
+                  {f.explanation}
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <span className="text-xs font-semibold text-white block">Evidence Scope</span>
+                {f.responding.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {f.responding.map((s) => (
+                      <SegmentChip key={s} id={s} />
+                    ))}
+                  </div>
+                ) : (
+                  <span className="text-xs text-[#5e6b94]">Evaluated across {fmtInt(f.sampleSize)} accounts</span>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-5 pt-3 border-t border-white/5">
+              <Link
+                to="/recommendations"
+                className="w-full flex items-center justify-between rounded-xl border border-blue-500/40 bg-blue-600/20 p-3 text-xs text-blue-300 hover:bg-blue-600/30 transition-all font-semibold"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Zap size={14} className="text-blue-400 shrink-0" />
+                  <span className="truncate">
+                    {linkedRecs[0] ? `View Strategy (${linkedRecs.length} active)` : 'View Strategy Recommendations'}
+                  </span>
+                </div>
+                <ArrowRight size={13} className="shrink-0" />
+              </Link>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Comparison Chart */}
+      <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm">
+        <div className="pb-4 border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-white tracking-tight">Correlation vs. True Causation Comparison</h2>
+            <p className="text-xs text-[#8f9bc3] mt-0.5">
+              Side-by-side comparison of naive user correlation vs. debiased DoubleML causal lift.
+            </p>
+          </div>
+          <div className="flex items-center gap-4 text-xs">
+            <span className="flex items-center gap-1.5 text-[#8f9bc3]">
+              <span className="size-2.5 rounded-sm bg-slate-500" /> Naive Correlation
             </span>
-          </p>
-          {loading ? <Skeleton className="h-[220px]" /> : <NaiveVsCausalBars />}
+            <span className="flex items-center gap-1.5 text-blue-400 font-semibold">
+              <span className="size-2.5 rounded-sm bg-blue-500" /> True Causal Effect (DoubleML)
+            </span>
+          </div>
         </div>
-      </Card>
 
-      <Card className="col-span-6">
-        <CardHeader title={<span className="flex items-center gap-2"><ThumbsUp size={16} className="text-risk-low" aria-hidden />Worth promoting</span>} subtitle="Reliable, meaningful effect on retention" />
-        <ul className="px-5 pb-5">
-          {promote.map((x) => (
-            <li key={x.id} className="flex items-center justify-between gap-3 border-b border-line py-2.5 last:border-0">
-              <button type="button" onClick={() => setParams({ feature: x.id }, { replace: true })} className="text-left text-sm font-medium text-fg hover:text-accent">
-                {x.name}
-              </button>
-              <span className="num text-sm font-semibold text-fg">
-                {fmtPts(x.lift)} <span className="text-xs font-normal text-fg-2">({fmtRange(x.lo, x.hi)})</span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      </Card>
-      <Card className="col-span-6">
-        <CardHeader title={<span className="flex items-center gap-2"><ThumbsDown size={16} className="text-fg-2" aria-hidden />Don't prioritize</span>} subtitle="No effect we can tell apart from zero" />
-        <ul className="px-5 pb-5">
-          {skip.map((x) => (
-            <li key={x.id} className="flex items-center justify-between gap-3 border-b border-line py-2.5 last:border-0">
-              <button type="button" onClick={() => setParams({ feature: x.id }, { replace: true })} className="text-left text-sm font-medium text-fg-2 hover:text-accent">
-                {x.name}
-              </button>
-              <span className="num text-sm text-fg-2">
-                {fmtPts(x.lift)} <span className="text-xs">({fmtRange(x.lo, x.hi)})</span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      </Card>
-
-      <Accordion className="col-span-12" title="Assumptions behind these numbers" subtitle="What has to be true for the effects to hold">
-        <ol className="list-decimal space-y-2 pl-5 text-sm text-fg-2">
-          {featureAssumptions.map((a) => (
-            <li key={a}>{a}</li>
-          ))}
-        </ol>
-      </Accordion>
-    </>
+        <div className="mt-5">
+          {loading ? <Skeleton className="h-[220px] rounded-xl" /> : <NaiveVsCausalBars data={allFeatures as any} />}
+        </div>
+      </div>
+    </div>
   )
 }
