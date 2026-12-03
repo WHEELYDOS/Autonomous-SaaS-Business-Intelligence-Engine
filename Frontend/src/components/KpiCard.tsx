@@ -15,6 +15,7 @@ export default function KpiCard({
   tone,
   to,
   loading,
+  className,
 }: {
   label: string
   value: ReactNode
@@ -26,6 +27,7 @@ export default function KpiCard({
   tone?: 'decision'
   to?: string
   loading?: boolean
+  className?: string
 }) {
   const up = delta?.startsWith('+')
   const isDecision = tone === 'decision'
@@ -34,22 +36,11 @@ export default function KpiCard({
     <Card
       as="div"
       className={cx(
-        'group relative col-span-2 flex flex-col p-4.5 rounded-card transition-all duration-200',
-        isDecision
-          ? 'border-amber-500/40 bg-gradient-to-b from-amber-500/[0.08] to-surface shadow-md shadow-amber-500/5 hover:border-amber-500/60'
-          : 'hover:border-line-strong'
+        'group relative flex flex-col p-5 rounded-xl border border-line bg-surface/80 hover:bg-surface transition-all duration-200 shadow-xs hover:shadow-md hover:border-line-strong',
+        isDecision && 'border-amber-500/40 bg-amber-500/[0.03] hover:border-amber-500/60',
+        className
       )}
     >
-      {/* Subtle top ambient highlight */}
-      <div
-        className={cx(
-          'absolute top-0 left-0 right-0 h-[2px] transition-opacity duration-300',
-          isDecision
-            ? 'bg-gradient-to-r from-amber-500/40 via-amber-400 to-amber-500/40 opacity-100'
-            : 'bg-gradient-to-r from-transparent via-white/10 to-transparent opacity-40 group-hover:via-accent/60 group-hover:opacity-100'
-        )}
-      />
-
       <div className="flex items-center justify-between gap-1">
         <div className="flex items-center gap-1.5">
           <p className={cx('text-xs font-semibold tracking-wide uppercase', isDecision ? 'text-amber-400' : 'text-fg-2')}>
@@ -58,9 +49,9 @@ export default function KpiCard({
           <HowCalculated label={label}>{how}</HowCalculated>
         </div>
         {isDecision && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-            <span className="size-1.5 rounded-full bg-amber-400 pulse-amber" />
-            ACTION
+          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+            <span className="size-1.5 rounded-full bg-amber-400" />
+            Decision
           </span>
         )}
       </div>
@@ -77,7 +68,7 @@ export default function KpiCard({
               {value}
             </p>
             {series && (
-              <div className="pb-0.5 opacity-90 transition-opacity group-hover:opacity-100">
+              <div className="pb-0.5 opacity-85 transition-opacity group-hover:opacity-100">
                 <Sparkline
                   data={series}
                   width={76}
@@ -89,35 +80,37 @@ export default function KpiCard({
             )}
           </div>
 
-          <div className="mt-auto pt-3 text-xs text-fg-2">
-            {delta ? (
-              <span className="inline-flex items-center gap-1.5">
-                <span
-                  className={cx(
-                    'num inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold border',
-                    good
-                      ? 'bg-risk-low/10 text-risk-low border-risk-low/20'
-                      : 'bg-risk-high/10 text-risk-high border-risk-high/20'
-                  )}
-                >
-                  {up ? <ArrowUpRight size={12} strokeWidth={2.5} aria-hidden /> : <ArrowDownRight size={12} strokeWidth={2.5} aria-hidden />}
-                  {delta}
+          <div className="mt-3 pt-2 border-t border-line/60 flex items-center justify-between text-xs text-fg-2">
+            <div>
+              {delta ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className={cx(
+                      'num inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-semibold',
+                      good
+                        ? 'bg-risk-low/10 text-risk-low'
+                        : 'bg-risk-high/10 text-risk-high'
+                    )}
+                  >
+                    {up ? <ArrowUpRight size={12} strokeWidth={2.5} aria-hidden /> : <ArrowDownRight size={12} strokeWidth={2.5} aria-hidden />}
+                    {delta}
+                  </span>
+                  <span className="text-[11px] text-fg-2">vs last 30d</span>
                 </span>
-                <span className="text-[11px] text-fg-2/80">vs last 30d</span>
-              </span>
-            ) : (
-              sub
+              ) : (
+                sub
+              )}
+            </div>
+
+            {to && (
+              <Link
+                to={to}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:text-accent-strong hover:underline transition-colors"
+              >
+                Review <ArrowRight size={12} aria-hidden />
+              </Link>
             )}
           </div>
-
-          {to && (
-            <Link
-              to={to}
-              className="mt-2.5 inline-flex items-center gap-1 text-xs font-semibold text-amber-400 hover:text-amber-300 hover:underline transition-colors"
-            >
-              Review now <ArrowRight size={12} aria-hidden />
-            </Link>
-          )}
         </>
       )}
     </Card>
