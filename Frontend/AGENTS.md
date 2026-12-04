@@ -1,4 +1,4 @@
-# figma-make-app
+# figma-make-app flow
 
 React + Vite + Tailwind CSS project running inside Figma Make.
 
@@ -21,7 +21,7 @@ This is the canonical project structure. Start with task-relevant files below. O
 - `vite.config.ts` - Vite configuration with React, Tailwind CSS v4, and Figma Make plugins plus the `@` alias for `src`
 - `.mise.toml` - Toolchain versions for Node.js and pnpm
 
-## Dependencies
+## Dependencies here
 
 - Runtime: React 19 and React DOM 19
 - Styling: Tailwind CSS v4 with the `@tailwindcss/vite` plugin
