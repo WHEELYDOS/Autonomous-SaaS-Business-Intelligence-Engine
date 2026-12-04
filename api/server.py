@@ -9,6 +9,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import sqlite3
@@ -20,8 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -1186,3 +1188,85 @@ async def get_anomalies():
             })
 
     return anomalies
+
+
+# ---------------------------------------------------------------------------
+# Real-time Simulation & Live Stream (/ws/live, /api/stream, /api/simulation)
+# ---------------------------------------------------------------------------
+from api.realtime import SimulationEngine
+
+_sim_engine = SimulationEngine(lambda: {}, _get_pipeline)
+
+
+class SimulationControlRequest(BaseModel):
+    scenario: Optional[str] = None
+    interval_seconds: Optional[float] = None
+    intensity: Optional[float] = None
+    target_segment: Optional[str] = None
+    speed_preset: Optional[str] = None
+    presentation_mode: Optional[bool] = None
+    is_running: Optional[bool] = None
+
+
+@app.get("/api/simulation")
+async def get_simulation_status():
+    """Return current real-time simulation configuration and counters."""
+    return _sim_engine.get_status()
+
+
+@app.post("/api/simulation/control")
+async def control_simulation(req: SimulationControlRequest):
+    """Update real-time simulation controls (pause/resume, scenario, speed, intensity)."""
+    updates = req.model_dump(exclude_unset=True)
+    return _sim_engine.update_control(updates)
+
+
+@app.post("/api/simulation/simulate-next-day")
+async def simulate_next_day():
+    """Advance the simulation watermark by 1 day and emit a new tick."""
+    return _sim_engine.simulate_next_day()
+
+
+@app.post("/api/simulation/reset")
+async def reset_simulation():
+    """Reset simulation counters, ring buffers, and watermark to baseline."""
+    _sim_engine.reset()
+    return _sim_engine.get_status()
+
+
+@app.websocket("/ws/live")
+async def websocket_live(websocket: WebSocket):
+    """Stream 1-second real-time KPI, feed, and agent snapshots over WebSocket."""
+    await websocket.accept()
+    try:
+        while True:
+            snapshot = _sim_engine.build_snapshot(tick=True)
+            await websocket.send_json(snapshot)
+            await asyncio.sleep(_sim_engine.interval_seconds)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@app.get("/api/stream")
+async def sse_live_stream():
+    """Server-Sent Events fallback for clients when WebSocket is unavailable."""
+    async def event_generator():
+        while True:
+            snapshot = _sim_engine.build_snapshot(tick=True)
+            yield f"data: {json.dumps(snapshot)}\n\n"
+            await asyncio.sleep(_sim_engine.interval_seconds)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
