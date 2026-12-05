@@ -51,7 +51,11 @@ def _resolve_db_path() -> Path:
     tmp_db = Path(tempfile.gettempdir()) / "saas_bi_runs.db"
     if seed_db.exists() and not tmp_db.exists():
         try:
-            shutil.copy2(seed_db, tmp_db)
+            # Skip copying if seed_db is an unexpanded Git LFS pointer on serverless hosts.
+            with open(seed_db, "rb") as sf:
+                is_sqlite = sf.read(15) == b"SQLite format 3"
+            if is_sqlite:
+                shutil.copy2(seed_db, tmp_db)
         except Exception:
             pass
     return tmp_db

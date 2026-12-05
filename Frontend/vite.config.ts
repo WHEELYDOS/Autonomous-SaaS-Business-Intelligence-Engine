@@ -1,10 +1,11 @@
+
+
 import { defineConfig, type HtmlTagDescriptor, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'node:path'
 
 import siteConfiguration from './.figma/make/site.json'
-
 
 // Vite config — https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
@@ -31,17 +32,27 @@ react(),
       },
     },
     server: {
-      host: process.env.FIGMA_DEV_SERVER_HOST || '0.0.0.0',
+      host: process.env.FIGMA_DEV_SERVER_HOST || 'localhost',
       port: parseInt(process.env.PORT || '5173'),
-      strictPort: true,
+      strictPort: false,
       watch: {
         ignored: [
           '**/.figma/**',
 ],
       },
+      proxy: {
+        '/api': {
+          target: process.env.VITE_API_BASE || 'http://localhost:8000',
+          changeOrigin: true,
+        },
+        '/ws': {
+          target: (process.env.VITE_API_BASE || 'http://localhost:8000').replace(/^http/, 'ws'),
+          ws: true,
+        },
+      },
     },
     preview: {
-      host: process.env.FIGMA_DEV_SERVER_HOST || '0.0.0.0',
+      host: process.env.FIGMA_DEV_SERVER_HOST || 'localhost',
       port: parseInt(process.env.PORT || '5173'),
     },
   }
@@ -386,4 +397,3 @@ function figmaMakeKitPlugin(options: { storiesGlob: string | string[] }): Plugin
     },
   }
 }
-
