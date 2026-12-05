@@ -371,15 +371,17 @@ python pipeline.py --adapter telco_churn --data-dir data/raw/
 streamlit run testing_ui/app.py
 ```
 
-### Option 5: Deploy to Vercel
+### Option 5: Deploy to Vercel (Multi-Service)
 
-The repository includes [vercel.json](vercel.json) and [.vercelignore](.vercelignore) configured for single-project full-stack deployment:
+The repository includes [vercel.json](vercel.json) and [.vercelignore](.vercelignore) configured for **Vercel Services** deployment:
 
 1. Import the GitHub repository in the Vercel dashboard (keep the Root Directory as `.`).
-2. Vercel builds the Vite frontend from `Frontend/` into `Frontend/dist`.
-3. Requests to `/api/*` rewrite to the FastAPI entrypoint in `api/server.py` (with lightweight runtime dependencies from `requirements.txt` and writable SQLite/audit state stored in `/tmp`).
-4. Live dashboard updates automatically fall back from WebSockets to HTTP polling (`GET /api/snapshot`) on serverless hosts.
-5. *(Optional)* Set `OPENAI_API_KEY` in Vercel Project Environment Variables if running LLM-backed features in production.
+2. Vercel builds three services in one project:
+   - `frontend` (`Frontend/`, Vite SPA) — receives public non-API traffic (`/(.*)`).
+   - `app` (`.`, FastAPI `api.server:app`) — receives public `/api/(.*)` traffic and serves dashboard/ML data.
+   - `action_agent` (`action_agent/`, FastAPI `server:app`) — stays **internal** and is invoked by `app` over the `ACTION_AGENT_URL` service binding.
+3. Run `vercel dev` locally to test all services, rewrites, and service bindings together.
+4. *(Optional)* Set `OPENAI_API_KEY` in Vercel Project Environment Variables if running LLM-backed features in production.
 
 ---
 
@@ -402,8 +404,9 @@ The repository includes [vercel.json](vercel.json) and [.vercelignore](.vercelig
 │   ├── churn_prediction.py      # Agent 2: Cox PH + Gradient Boosting
 │   ├── feature_analysis.py      # Agent 3: Double ML causal inference
 │   └── strategy_agent.py        # Agent 4: LLM reasoning + heuristic fallback
-├── action_agent/                # Agent 5: Action execution (LangGraph)
+├── action_agent/                # Agent 5: Action execution (LangGraph + internal service)
 │   ├── agent.py                 # LangGraph StateGraph workflow
+│   ├── server.py                # FastAPI microservice entrypoint (`POST /execute`)
 │   ├── schemas.py               # StrategyRecommendation input contract
 │   ├── tools.py                 # GrowthBook, Stripe, Slack mock tools
 │   ├── config.py                # Configuration and environment

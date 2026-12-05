@@ -19,6 +19,9 @@ import sqlite3
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -1051,6 +1054,49 @@ async def get_recommendations():
     return result
 
 
+async def _invoke_action_agent(
+    action_input: dict[str, Any],
+    human_approved: bool,
+    auto_approve_test: bool,
+) -> dict[str, Any]:
+    """Call internal action_agent service via Vercel binding or fallback in-process."""
+    action_agent_url = os.environ.get("ACTION_AGENT_URL", "").strip()
+    if action_agent_url:
+        endpoint = urllib.parse.urljoin(action_agent_url.rstrip("/") + "/", "execute")
+        payload = json.dumps({
+            "recommendation_input": action_input,
+            "human_approved": human_approved,
+            "auto_approve_test": auto_approve_test,
+        }).encode("utf-8")
+
+        def _post() -> dict[str, Any]:
+            http_req = urllib.request.Request(
+                endpoint,
+                data=payload,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(http_req, timeout=25) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as http_err:
+                detail = http_err.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"action_agent HTTP {http_err.code}: {detail}") from http_err
+
+        return await asyncio.to_thread(_post)
+
+    action_dir = str(PROJECT_ROOT / "action_agent")
+    if action_dir not in sys.path:
+        sys.path.insert(0, action_dir)
+    from action_agent.agent import run_action_agent
+
+    return run_action_agent(
+        action_input,
+        human_approved=human_approved,
+        auto_approve_test=auto_approve_test,
+    )
+
+
 @app.post("/api/recommendations/decide", response_model=ApprovalResponse)
 async def decide_recommendation(req: ApprovalRequest):
     """Approve or reject a recommendation — calls through to the Action Agent.
@@ -1109,10 +1155,7 @@ async def decide_recommendation(req: ApprovalRequest):
                 "justification": rec.get("justification", ""),
             }
 
-            sys.path.insert(0, str(PROJECT_ROOT / "action_agent"))
-            from action_agent.agent import run_action_agent
-
-            result_state = run_action_agent(
+            result_state = await _invoke_action_agent(
                 action_input,
                 human_approved=is_approved,
                 auto_approve_test=is_approved,

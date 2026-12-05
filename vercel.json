@@ -1,21 +1,47 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "cd Frontend && npm install --no-audit --no-fund && npm run build",
-  "outputDirectory": "Frontend/dist",
-  "functions": {
-    "api/server.py": {
-      "includeFiles": "{data/**,action_agent/**}",
-      "excludeFiles": "{Frontend/**,Dataset/**,notebooks/**,testing_ui/**,agents/**,Synopsis/**,docs/**}"
+  "services": {
+    "frontend": {
+      "root": "Frontend",
+      "framework": "vite"
+    },
+    "app": {
+      "root": ".",
+      "framework": "fastapi",
+      "entrypoint": "api.server:app",
+      "functions": {
+        "api/server.py": {
+          "includeFiles": "{data/**,action_agent/**}",
+          "excludeFiles": "{Frontend/**,Dataset/**,notebooks/**,testing_ui/**,agents/**,Synopsis/**,docs/**}"
+        }
+      },
+      "bindings": [
+        {
+          "type": "service",
+          "service": "action_agent",
+          "format": "url",
+          "env": "ACTION_AGENT_URL"
+        }
+      ]
+    },
+    "action_agent": {
+      "root": "action_agent",
+      "framework": "fastapi",
+      "entrypoint": "server:app"
     }
   },
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "/api/server"
+      "destination": {
+        "service": "app"
+      }
     },
     {
-      "source": "/((?!api/).*)",
-      "destination": "/index.html"
+      "source": "/(.*)",
+      "destination": {
+        "service": "frontend"
+      }
     }
   ]
 }

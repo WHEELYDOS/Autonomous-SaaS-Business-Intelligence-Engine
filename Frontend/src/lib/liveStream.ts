@@ -106,8 +106,12 @@ export interface RealtimeSnapshot {
 export type StreamConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline'
 
 const RAW_API_BASE = import.meta.env.VITE_API_BASE
-const API_BASE = (RAW_API_BASE ?? (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/$/, '')
-const WS_URL = API_BASE ? `${API_BASE.replace(/^http/, 'ws')}/ws/live` : ''
+const API_BASE = (RAW_API_BASE ?? '').replace(/\/$/, '')
+const WS_URL = API_BASE
+  ? `${API_BASE.replace(/^http/, 'ws')}/ws/live`
+  : typeof window !== 'undefined'
+    ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/live`
+    : ''
 const SSE_URL = `${API_BASE}/api/stream`
 const SNAPSHOT_URL = `${API_BASE}/api/snapshot`
 // Serverless hosts (e.g. Vercel) do not keep persistent WebSocket/SSE connections open.
@@ -125,27 +129,32 @@ export function useRealtimeStream() {
     let reconnectTimer: number | null = null
     let pollTimer: number | null = null
 
-    if (USE_SNAPSHOT_POLLING) {
-      const fetchSnapshot = async () => {
-        try {
-          const res = await fetch(SNAPSHOT_URL, { headers: { Accept: 'application/json' } })
-          if (!res.ok) throw new Error(`HTTP ${res.status}`)
-          const data = (await res.json()) as RealtimeSnapshot
-          if (!closed) {
-            retryCount.current = 0
-            setSnapshot(data)
-            setConnection('connected')
-          }
-        } catch {
-          if (!closed) {
-            retryCount.current += 1
-            setConnection(retryCount.current > 2 ? 'offline' : 'reconnecting')
-          }
+    const fetchSnapshot = async () => {
+      try {
+        const res = await fetch(SNAPSHOT_URL, { headers: { Accept: 'application/json' } })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data = (await res.json()) as RealtimeSnapshot
+        if (!closed) {
+          retryCount.current = 0
+          setSnapshot(data)
+          setConnection('connected')
+        }
+      } catch {
+        if (!closed) {
+          retryCount.current += 1
+          setConnection(retryCount.current > 2 ? 'offline' : 'reconnecting')
         }
       }
+    }
 
+    const startSnapshotPolling = () => {
+      if (closed || pollTimer !== null) return
       fetchSnapshot()
       pollTimer = window.setInterval(fetchSnapshot, 15000)
+    }
+
+    if (USE_SNAPSHOT_POLLING) {
+      startSnapshotPolling()
 
       return () => {
         closed = true
@@ -156,6 +165,11 @@ export function useRealtimeStream() {
     const scheduleReconnect = () => {
       if (closed) return
       retryCount.current += 1
+      // After WS + SSE both fail (e.g., vercel dev serverless runtime), fall back to HTTP snapshot polling.
+      if (retryCount.current >= 2) {
+        startSnapshotPolling()
+        return
+      }
       const delay = Math.min(5000, 800 * Math.pow(1.4, Math.min(retryCount.current, 5)))
       setConnection('reconnecting')
       reconnectTimer = window.setTimeout(connectWs, delay)
@@ -222,7 +236,7 @@ export function useRealtimeStream() {
         ws.onclose = () => {
           ws = null
           if (!closed) {
-            // Try SSE fallback once before backoff reconnect
+            // Try SSE fallback once before polling/backoff
             if (retryCount.current === 0) {
               retryCount.current = 1
               connectSseFallback()

@@ -15,6 +15,7 @@ Synopsis
 docs
 .superpowers
 Action agent
+action_agent/audit_log.jsonl
 *.bat
 start_dev.py
 requirements-ml.txt
