@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from 'react'
-import { api } from '@/lib/api'
+import { api, type Recommendation as ApiRecommendation } from '@/lib/api'
 import { useRealtimeStream, type RealtimeSnapshot, type StreamConnectionStatus } from '@/lib/liveStream'
-import { recommendations, registerRecommendation, type ActionLogRow, type ActionType, type LogStatus, type SegmentId } from '@/data/mock'
+import { recommendations as mockRecommendations, registerRecommendation, type ActionLogRow, type LogStatus } from '@/data/mock'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -46,6 +46,7 @@ type State = {
   // Backend-fetched data
   backendReady: boolean
   backendError: string | null
+  backendRecs: ApiRecommendation[]
 }
 
 type Action =
@@ -64,6 +65,7 @@ type Action =
   | { type: 'PUSH_TOAST'; toast: Toast }
   | { type: 'DISMISS_TOAST'; id: number }
   | { type: 'SET_REC_STATUSES'; recs: Record<string, RecState> }
+  | { type: 'SET_BACKEND_RECS'; recs: ApiRecommendation[] }
   | { type: 'SET_LOG'; log: ActionLogRow[] }
   | { type: 'SET_MODE_FROM_BACKEND'; mode: Mode }
   | { type: 'BACKEND_READY' }
@@ -92,6 +94,7 @@ const initialState = (): State => ({
   toasts: [],
   backendReady: false,
   backendError: null,
+  backendRecs: [],
 })
 
 function reducer(state: State, action: Action): State {
@@ -176,6 +179,8 @@ function reducer(state: State, action: Action): State {
       return { ...state, toasts: state.toasts.filter((t) => t.id !== action.id) }
     case 'SET_REC_STATUSES':
       return { ...state, recs: action.recs }
+    case 'SET_BACKEND_RECS':
+      return { ...state, backendRecs: action.recs }
     case 'SET_LOG':
       return { ...state, log: action.log }
     case 'BACKEND_READY':
@@ -224,7 +229,10 @@ function mapApiStatusToRec(status: string): RecStatus {
 
 function relativeTime(iso: string | null): string {
   if (!iso) return 'unknown'
-  const diff = Date.now() - new Date(iso).getTime()
+  if (iso === 'just now') return 'just now'
+  const parsed = new Date(iso).getTime()
+  if (Number.isNaN(parsed)) return iso
+  const diff = Date.now() - parsed
   const mins = Math.floor(diff / 60000)
   if (mins < 1) return 'just now'
   if (mins < 60) return `${mins}m ago`
@@ -243,6 +251,31 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const { snapshot: realtime, connection: streamStatus } = useRealtimeStream()
   const lastStrategyRunRef = useRef<string | null>(null)
   const lastActionRunRef = useRef<string | null>(null)
+  const lastBootIdRef = useRef<string | null>(null)
+
+  const syncBootId = useCallback((bootId?: string) => {
+    if (!bootId) return false
+    let prev: string | null = null
+    try {
+      prev = localStorage.getItem('bi-server-boot-id')
+    } catch {
+      prev = lastBootIdRef.current
+    }
+    if (prev !== bootId) {
+      lastBootIdRef.current = bootId
+      try {
+        localStorage.setItem('bi-server-boot-id', bootId)
+        localStorage.removeItem('demo-approvals')
+      } catch {
+        /* ignore */
+      }
+      window.dispatchEvent(new CustomEvent('demo-approval-added'))
+      window.dispatchEvent(new CustomEvent('bi-server-restarted'))
+      return prev !== null
+    }
+    lastBootIdRef.current = bootId
+    return false
+  }, [])
 
   // Theme sync
   useEffect(() => {
@@ -264,16 +297,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       try {
         // Ping status first — if this fails, backend is down
         const status = await api.status()
+        syncBootId(status.boot_id)
 
         if (cancelled) return
 
-        // Load recommendations
+        // Load recommendations (purely real backend recommendations when connected)
         const recs = await api.recommendations()
         if (!cancelled) {
           const recMap: Record<string, RecState> = {}
-          for (const m of recommendations) {
-            recMap[m.id] = { status: 'pending' }
-          }
           for (const r of recs) {
             registerRecommendation(r)
             const id = r.recommendation_id || r.id
@@ -284,6 +315,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               rejectReason: r.reject_reason ?? undefined,
             }
           }
+          dispatch({ type: 'SET_BACKEND_RECS', recs })
           dispatch({ type: 'SET_REC_STATUSES', recs: recMap })
         }
 
@@ -324,6 +356,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : String(err)
           console.warn('[AppState] Backend not reachable:', msg)
+          const fallbackRecMap: Record<string, RecState> = {}
+          for (const m of mockRecommendations) {
+            fallbackRecMap[m.id] = { status: 'pending' }
+          }
+          dispatch({ type: 'SET_REC_STATUSES', recs: fallbackRecMap })
           dispatch({ type: 'BACKEND_ERROR', error: msg })
           dispatch({ type: 'REFRESH_END', label: 'backend offline' })
         }
@@ -336,9 +373,46 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  // Auto-sync recommendations and action logs whenever Strategy or Action Agent completes
+  // Auto-sync when backend server restarts or when Strategy / Action Agent completes
   useEffect(() => {
-    if (!realtime?.agents) return
+    if (!realtime) return
+    const restarted = syncBootId(realtime.boot_id)
+    if (restarted) {
+      Promise.all([api.recommendations(), api.actions()])
+        .then(([recs, actionsData]) => {
+          const recMap: Record<string, RecState> = {}
+          for (const r of recs) {
+            registerRecommendation(r)
+            const id = r.recommendation_id || r.id
+            recMap[id] = {
+              status: mapApiStatusToRec(r.status),
+              decidedBy: r.decided_by ?? undefined,
+              decidedAt: r.decided_at ? relativeTime(r.decided_at) : undefined,
+              rejectReason: r.reject_reason ?? undefined,
+            }
+          }
+          dispatch({ type: 'SET_BACKEND_RECS', recs })
+          dispatch({ type: 'SET_REC_STATUSES', recs: recMap })
+          const log: ActionLogRow[] = actionsData.log.map((l) => ({
+            id: l.id,
+            time: relativeTime(l.time),
+            recommendation: l.recommendation,
+            recId: l.rec_id,
+            type: l.type,
+            segment: l.segment_id,
+            approvedBy: l.approved_by,
+            status: l.status as ActionLogRow['status'],
+            accounts: l.accounts,
+            result: l.result,
+            error: l.error,
+            payload: l.payload,
+          }))
+          dispatch({ type: 'SET_LOG', log })
+        })
+        .catch(() => {})
+    }
+
+    if (!realtime.agents) return
     const strat = realtime.agents.find((a) => a.name === 'Strategy Agent')
     const act = realtime.agents.find((a) => a.name === 'Action Agent')
 
@@ -356,6 +430,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             rejectReason: r.reject_reason ?? undefined,
           }
         }
+        dispatch({ type: 'SET_BACKEND_RECS', recs })
         dispatch({ type: 'SET_REC_STATUSES', recs: recMap })
         dispatch({ type: 'REFRESH_END', label: 'just now' })
       }).catch(() => {})
@@ -381,7 +456,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         dispatch({ type: 'SET_LOG', log })
       }).catch(() => {})
     }
-  }, [realtime])
+  }, [realtime, syncBootId])
 
   // -------------------------------------------------------------------------
   // Toast helper
@@ -407,6 +482,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // -------------------------------------------------------------------------
   const approve = useCallback(
     async (id: string) => {
+      // OPTIMISTIC UPDATE: Update state immediately
+      dispatch({ type: 'APPROVE', id, decidedBy: 'you' })
+
       try {
         const result = await api.decide({
           recommendation_id: id,
@@ -414,7 +492,26 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           idempotency_key: `${id}-${Date.now()}`,
         })
         dispatch({ type: 'APPROVE', id, decidedBy: result.approver ?? 'you' })
-        // Add a log entry for this approval
+        // Sync authoritative action log from backend
+        api.actions().then((actionsData) => {
+          const log: ActionLogRow[] = actionsData.log.map((l) => ({
+            id: l.id,
+            time: relativeTime(l.time),
+            recommendation: l.recommendation,
+            recId: l.rec_id,
+            type: l.type,
+            segment: l.segment_id,
+            approvedBy: l.approved_by,
+            status: l.status as ActionLogRow['status'],
+            accounts: l.accounts,
+            result: l.result,
+            error: l.error,
+            payload: l.payload,
+          }))
+          dispatch({ type: 'SET_LOG', log })
+        }).catch(() => {})
+        toast({ tone: 'success', title: 'Recommendation approved', body: 'The action has been recorded.' })
+      } catch {
         const row: ActionLogRow = {
           id: `L-${id}-${Date.now()}`,
           time: 'just now',
@@ -422,15 +519,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           recId: id,
           type: 'approved',
           segment: null,
-          approvedBy: result.approver ?? 'you',
+          approvedBy: 'you',
           status: 'Queued',
           accounts: 0,
+          payload: {},
         }
         dispatch({ type: 'PUSH_LOG', row })
-        toast({ tone: 'success', title: 'Recommendation approved', body: 'The action has been queued.' })
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Approval failed'
-        toast({ tone: 'error', title: 'Approval failed', body: msg })
+        toast({ tone: 'success', title: 'Recommendation approved', body: 'Saved locally (offline fallback)' })
       }
     },
     [toast],
@@ -438,17 +533,23 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   const reject = useCallback(
     async (id: string, reason: string) => {
+      // OPTIMISTIC UPDATE: Update state immediately for prototype mode
+      dispatch({ type: 'REJECT', id, reason, decidedBy: 'you' })
+
+      // Try to sync with backend (optional for prototype)
       try {
         const result = await api.decide({
           recommendation_id: id,
           decision: 'rejected',
           reason,
         })
+        // Update with backend response if available
         dispatch({ type: 'REJECT', id, reason, decidedBy: result.approver ?? 'you' })
         toast({ tone: 'info', title: 'Recommendation rejected' })
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Rejection failed'
-        toast({ tone: 'error', title: 'Rejection failed', body: msg })
+        // Backend unavailable - that's OK for prototype, state already updated
+        console.log('[Prototype Mode] Rejection saved locally (backend unavailable)')
+        toast({ tone: 'info', title: 'Recommendation rejected', body: 'Saved locally (prototype mode)' })
       }
     },
     [toast],

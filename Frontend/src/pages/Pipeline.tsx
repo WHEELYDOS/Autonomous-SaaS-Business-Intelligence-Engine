@@ -20,6 +20,8 @@ import {
 import { api, type PipelineData, type RunRecord } from '@/lib/api'
 import { fmtInt } from '@/lib/format'
 import { useApp } from '@/state/AppState'
+import { useDemoState } from '@/state/DemoState'
+import { getDemoPipelineStatus } from '@/data/demoFullData'
 import DataTable from '@/components/DataTable'
 import {
   Button,
@@ -30,6 +32,7 @@ import {
 
 export default function Pipeline() {
   const { state, realtime, refresh, toast } = useApp()
+  const { demoMode, currentDay } = useDemoState()
   const [schedule, setSchedule] = useState('daily-06')
   const [mappings, setMappings] = useState(schemaMappings)
   const [meta, setMeta] = useState<PipelineData | null>(null)
@@ -41,8 +44,20 @@ export default function Pipeline() {
     api.runs().then(setRuns).catch(() => {})
   }, [state.lastRun.label, realtime?.kpis?.total_events_emitted])
 
+  // Use demo data if in demo mode
+  const demoPipeline = demoMode ? getDemoPipelineStatus(currentDay) : []
+
   const liveAgents = realtime?.agents ?? []
-  const stageList = liveAgents.length > 0
+  const stageList = demoMode
+    ? demoPipeline.map((a) => ({
+        id: a.agentName,
+        name: a.agentName,
+        short: a.agentName.replace(' Agent', ''),
+        status: a.status === 'running' ? 'running' : a.status === 'completed' ? 'ok' : 'idle',
+        duration: a.duration,
+        detail: `${fmtInt(a.recordsProcessed)} records · ${a.lastRun}`,
+      }))
+    : liveAgents.length > 0
     ? [
         {
           id: 'ingest',
@@ -70,8 +85,15 @@ export default function Pipeline() {
         detail: '',
       }))
 
-  const activeCount = liveAgents.filter((a) => a.status !== 'error').length || 5
-  const totalRecords = realtime?.kpis?.business?.total_customers ?? meta?.n_records ?? 7043
+  const activeCount = demoMode
+    ? demoPipeline.filter((a) => a.status !== 'idle').length
+    : (liveAgents.filter((a) => a.status !== 'error').length || 5)
+  const totalRecords = demoMode
+    ? (demoPipeline[0]?.recordsProcessed ?? 2450)
+    : (realtime?.kpis?.business?.total_customers ?? meta?.n_records ?? 7043)
+  const totalDuration = demoMode
+    ? '15.7s'
+    : (meta?.total_duration || '25.1s')
 
   return (
     <div className="col-span-12 space-y-6">
@@ -139,7 +161,7 @@ export default function Pipeline() {
             <RefreshCw size={14} className="text-blue-400" />
           </div>
           <div className="mt-3">
-            <span className="text-2xl font-bold tracking-tight text-white block">{meta?.total_duration || '48.2s'}</span>
+            <span className="text-2xl font-bold tracking-tight text-white block">{totalDuration}</span>
           </div>
           <div className="mt-2 flex items-center justify-between text-xs">
             <span className="font-semibold text-blue-400">Staggered Workers</span>

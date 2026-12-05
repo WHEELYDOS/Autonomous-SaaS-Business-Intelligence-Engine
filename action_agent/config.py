@@ -7,6 +7,7 @@ and defines system-wide settings for LLMs, logging, and security.
 
 import os
 import logging
+import tempfile
 from pathlib import Path
 from typing import Optional
 from dotenv import load_dotenv
@@ -17,6 +18,17 @@ BASE_DIR = Path(__file__).resolve().parent
 # Load environment variables from .env file
 ENV_PATH = BASE_DIR / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
+
+
+def _resolve_audit_log_path() -> Path:
+    """Use /tmp for audit logs when deployed on read-only serverless filesystems."""
+    raw = os.getenv("AUDIT_LOG_FILE", "audit_log.jsonl")
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    if os.getenv("VERCEL") or not os.access(BASE_DIR, os.W_OK):
+        return Path(tempfile.gettempdir()) / raw
+    return BASE_DIR / raw
 
 
 class Settings:
@@ -31,7 +43,7 @@ class Settings:
     ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").lower()
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
     ENABLE_HITL: bool = os.getenv("ENABLE_HITL", "true").lower() in ("true", "1", "yes")
-    AUDIT_LOG_FILE: Path = BASE_DIR / os.getenv("AUDIT_LOG_FILE", "audit_log.jsonl")
+    AUDIT_LOG_FILE: Path = _resolve_audit_log_path()
 
     # Tool Execution Settings
     TOOL_TIMEOUT_SECONDS: int = int(os.getenv("TOOL_TIMEOUT_SECONDS", "30"))

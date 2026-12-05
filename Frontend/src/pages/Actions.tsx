@@ -17,6 +17,8 @@ import {
 import { api, type ActionsData } from '@/lib/api'
 import { fmtInt } from '@/lib/format'
 import { useApp } from '@/state/AppState'
+import { useDemoState } from '@/state/DemoState'
+import { getDemoActions } from '@/data/demoFullData'
 import DataTable from '@/components/DataTable'
 import { Modal } from '@/components/Overlay'
 import { OutcomeChart, VariantBars } from '@/components/charts'
@@ -31,17 +33,64 @@ import {
 
 export default function Actions() {
   const { state, realtime, retry, setAutomation, toast } = useApp()
+  const { demoMode, currentDay } = useDemoState()
   const [payload, setPayload] = useState<ActionLogRow | null>(null)
   const [actionsData, setActionsData] = useState<ActionsData | null>(null)
+  const [, setDemoTick] = useState(0)
   const loading = state.lastRun.loading
   const paused = state.automation === 'paused'
+
+  useEffect(() => {
+    if (!demoMode) return
+    const bump = () => setDemoTick((t) => t + 1)
+    window.addEventListener('demo-approval-added', bump)
+    window.addEventListener('demo-day-changed', bump)
+    window.addEventListener('demo-reset', bump)
+    return () => {
+      window.removeEventListener('demo-approval-added', bump)
+      window.removeEventListener('demo-day-changed', bump)
+      window.removeEventListener('demo-reset', bump)
+    }
+  }, [demoMode])
 
   useEffect(() => {
     api.actions().then(setActionsData).catch(() => {})
   }, [state.log.length, realtime?.kpis?.experiment?.treatment_count])
 
-  const rows = state.segmentFilter === 'all' ? state.log : state.log.filter((r) => r.segment === state.segmentFilter)
-  const stats = actionsData?.stats?.length ? actionsData.stats : mockStats
+  // Use demo data in demo mode, otherwise use real data
+  const demoRawActions = demoMode ? getDemoActions(currentDay) : []
+  const demoActions: ActionLogRow[] = demoRawActions.map((a) => ({
+        id: a.id,
+        time: a.time,
+        recommendation: a.recommendation,
+        recId: a.recId,
+        type: a.type,
+        segment: a.segment,
+        approvedBy: a.approvedBy,
+        status: a.status,
+        accounts: a.accounts,
+        result: a.result,
+        payload: {
+          demo: true,
+          recommendation_id: a.recId,
+          segment: a.segment,
+          accounts: a.accounts,
+          status: a.status,
+          result: a.result ?? null,
+        },
+      }))
+  const allRows: ActionLogRow[] = demoMode ? demoActions : state.log
+  const rows = state.segmentFilter === 'all' ? allRows : allRows.filter((r) => r.segment === state.segmentFilter)
+
+  const demoExecuted = demoRawActions.filter((a) => a.status === 'Executed').length
+  const demoMrrSaved = demoRawActions.reduce((s, a) => s + a.mrrSaved, 0)
+  const demoStats = [
+    { label: 'Approved actions (demo)', value: String(demoRawActions.length), hint: 'Recommendations approved in the current demo run.' },
+    { label: 'Completed executions', value: String(demoExecuted), hint: `${demoExecuted} of ${demoRawActions.length} actions completed.` },
+    { label: 'Accounts enrolled', value: fmtInt(demoRawActions.reduce((s, a) => s + a.accounts, 0)), hint: 'Total target cohort across approved campaigns.' },
+    { label: 'MRR protected (demo)', value: `$${fmtInt(demoMrrSaved)}`, hint: 'Estimated monthly revenue protected across active/completed campaigns.' },
+  ]
+  const stats = demoMode ? demoStats : (actionsData?.stats?.length ? actionsData.stats : mockStats)
   const exp = realtime?.kpis?.experiment
   const hasRealExperiment = Boolean(exp && (exp.treatment_count > 0 || exp.control_count > 0))
 
@@ -257,7 +306,7 @@ export default function Actions() {
                 <span>Retention recovery vs untreated control</span>
               </div>
             </div>
-            <StatusPill status="Executed" label={hasRealExperiment ? 'Tracking Live' : mockOutcome.verdict} />
+            <StatusPill status="Executed" label={hasRealExperiment ? 'Tracking Live' : 'Reference Sample'} />
           </div>
 
           <div className="mt-4 space-y-3">

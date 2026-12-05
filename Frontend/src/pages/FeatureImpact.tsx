@@ -57,13 +57,13 @@ export default function FeatureImpact() {
       return liveFeatures.map((x) => ({
         id: x.id,
         name: x.name,
-        lift: Math.abs(x.lift),
-        lo: Math.min(Math.abs(x.lo), Math.abs(x.hi)),
-        hi: Math.max(Math.abs(x.lo), Math.abs(x.hi)),
+        lift: x.lift,
+        lo: Math.min(x.lo, x.hi),
+        hi: Math.max(x.lo, x.hi),
         naive: x.naive,
         significant: x.significant,
         sampleSize: x.sample_size,
-        adoption: x.adoption ?? 'Live Telemetry',
+        adoption: x.adoption ?? 'Dataset telemetry',
         responding: x.responding ?? [],
         explanation: x.explanation,
       }))
@@ -74,6 +74,7 @@ export default function FeatureImpact() {
   const selectedId = params.get('feature') ?? allFeatures[0]?.id ?? 'scheduled-reports'
   const f = allFeatures.find((x) => x.id === selectedId) ?? allFeatures[0]
   const promote = allFeatures.filter((x) => x.significant)
+  const positiveDrivers = promote.filter((x) => x.lift > 0)
   const skip = allFeatures.filter((x) => !x.significant)
 
   const displayedFeatures = allFeatures.filter((item) => {
@@ -82,9 +83,9 @@ export default function FeatureImpact() {
     return true
   })
 
-  const topDriver = promote[0] ?? allFeatures[0]
+  const topDriver = [...positiveDrivers].sort((a, b) => b.lift - a.lift)[0] ?? promote[0] ?? allFeatures[0]
   const biggestTrap = useMemo(() => {
-    return [...allFeatures].sort((a, b) => (b.naive - b.lift) - (a.naive - a.lift))[0] ?? allFeatures[0]
+    return [...allFeatures].sort((a, b) => Math.abs(b.naive - b.lift) - Math.abs(a.naive - a.lift))[0] ?? allFeatures[0]
   }, [allFeatures])
 
   const linkedRecs = liveRecs.length > 0 ? liveRecs : mockRecs
@@ -155,7 +156,7 @@ export default function FeatureImpact() {
           </div>
           <div className="mt-2 flex items-center justify-between text-xs">
             <span className="text-rose-400 font-semibold">
-              {((biggestTrap?.naive ?? 0) - (biggestTrap?.lift ?? 0)).toFixed(1)} pt Bias Gap
+              {Math.abs((biggestTrap?.naive ?? 0) - (biggestTrap?.lift ?? 0)).toFixed(1)} pt Bias Gap
             </span>
             <span className="text-[#8f9bc3]">Naive vs DML</span>
           </div>
@@ -274,7 +275,8 @@ export default function FeatureImpact() {
                 ) : (
                   displayedFeatures.map((item, idx) => {
                     const isSelected = item.id === f?.id
-                    const isPositive = item.significant
+                    const isPositiveDriver = item.significant && item.lift > 0
+                    const isNegativeRisk = item.significant && item.lift < 0
                     return (
                       <div
                         key={item.id}
@@ -290,8 +292,10 @@ export default function FeatureImpact() {
                           <div
                             className={cx(
                               'size-9 rounded-xl flex items-center justify-center shrink-0 font-bold text-xs border',
-                              isPositive
+                              isPositiveDriver
                                 ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                : isNegativeRisk
+                                ? 'border-rose-500/30 bg-rose-500/10 text-rose-400'
                                 : 'border-white/10 bg-white/5 text-[#8f9bc3]',
                             )}
                           >
@@ -303,12 +307,14 @@ export default function FeatureImpact() {
                               <span
                                 className={cx(
                                   'rounded-md px-1.5 py-0.2 text-[10px] font-bold',
-                                  isPositive
+                                  isPositiveDriver
                                     ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                    : isNegativeRisk
+                                    ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                                     : 'bg-white/10 text-[#8f9bc3] border border-white/10',
                                 )}
                               >
-                                {isPositive ? 'PROMOTE' : 'SKIP PRIORITY'}
+                                {isPositiveDriver ? 'PROMOTE' : isNegativeRisk ? 'CHURN RISK FACTOR' : 'SKIP PRIORITY'}
                               </span>
                             </div>
                             <p className="text-[11px] text-[#8f9bc3] truncate mt-0.5 max-w-md">{item.explanation}</p>
@@ -316,8 +322,8 @@ export default function FeatureImpact() {
                         </div>
 
                         <div className="flex sm:flex-col items-end justify-between sm:justify-center shrink-0">
-                          <span className={cx('text-sm font-bold', isPositive ? 'text-emerald-400' : 'text-white/80')}>
-                            {fmtPts(item.lift)} Lift
+                          <span className={cx('text-sm font-bold', isPositiveDriver ? 'text-emerald-400' : isNegativeRisk ? 'text-rose-400' : 'text-white/80')}>
+                            {fmtPts(item.lift)}
                           </span>
                           <span className="text-[10px] text-[#5e6b94]">Range: {fmtRange(item.lo, item.hi)} pts</span>
                         </div>
@@ -359,19 +365,21 @@ export default function FeatureImpact() {
                 <span
                   className={cx(
                     'rounded-lg px-2.5 py-0.5 text-[11px] font-bold shrink-0',
-                    f.significant
+                    f.significant && f.lift > 0
                       ? 'border border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                      : f.significant && f.lift < 0
+                      ? 'border border-rose-500/30 bg-rose-500/15 text-rose-300'
                       : 'border border-amber-500/30 bg-amber-500/15 text-amber-300',
                   )}
                 >
-                  {f.significant ? 'Proven Driver' : 'Confounded'}
+                  {f.significant ? (f.lift >= 0 ? 'Proven Driver' : 'Churn Risk Factor') : 'Confounded'}
                 </span>
               </div>
 
               <div className="rounded-xl border border-white/10 bg-[#121633] p-4">
                 <span className="text-[10px] text-[#8f9bc3] uppercase tracking-wider block">True Causal Effect Magnitude</span>
                 <div className="flex items-baseline gap-2 mt-1">
-                  <span className={cx('text-3xl font-extrabold', f.significant ? 'text-emerald-400' : 'text-white')}>
+                  <span className={cx('text-3xl font-extrabold', f.significant ? (f.lift >= 0 ? 'text-emerald-400' : 'text-rose-400') : 'text-white')}>
                     {fmtPts(f.lift)}
                   </span>
                   <span className="text-xs text-[#8f9bc3]">retention impact</span>
@@ -389,24 +397,24 @@ export default function FeatureImpact() {
                   <div>
                     <div className="flex justify-between text-[#8f9bc3] mb-1">
                       <span>Naive Comparison</span>
-                      <span className="font-bold text-white">+{f.naive} pts</span>
+                      <span className="font-bold text-white">{fmtPts(f.naive)}</span>
                     </div>
                     <div className="h-2 rounded-full bg-white/10 overflow-hidden">
-                      <div className="h-full bg-slate-400 rounded-full" style={{ width: `${Math.min(100, Math.max(10, f.naive * 4))}%` }} />
+                      <div className="h-full bg-slate-400 rounded-full" style={{ width: `${Math.min(100, Math.max(8, Math.abs(f.naive) * 2.5))}%` }} />
                     </div>
                   </div>
 
                   <div>
                     <div className="flex justify-between text-[#8f9bc3] mb-1">
                       <span>DoubleML Causal Estimate</span>
-                      <span className={cx('font-bold', f.significant ? 'text-emerald-400' : 'text-white')}>
+                      <span className={cx('font-bold', f.significant ? (f.lift >= 0 ? 'text-emerald-400' : 'text-rose-400') : 'text-white')}>
                         {fmtPts(f.lift)}
                       </span>
                     </div>
                     <div className="h-2 rounded-full bg-white/10 overflow-hidden">
                       <div
-                        className={cx('h-full rounded-full', f.significant ? 'bg-emerald-400' : 'bg-blue-400')}
-                        style={{ width: `${Math.min(100, Math.max(10, f.lift * 4))}%` }}
+                        className={cx('h-full rounded-full', f.significant ? (f.lift >= 0 ? 'bg-emerald-400' : 'bg-rose-400') : 'bg-blue-400')}
+                        style={{ width: `${Math.min(100, Math.max(8, Math.abs(f.lift) * 2.5))}%` }}
                       />
                     </div>
                   </div>

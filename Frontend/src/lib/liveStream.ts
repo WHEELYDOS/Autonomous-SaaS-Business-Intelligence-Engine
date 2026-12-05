@@ -77,6 +77,7 @@ export interface LiveExperimentKPIs {
 
 export interface RealtimeSnapshot {
   type: string
+  boot_id?: string
   server_time: string
   display_clock: string
   simulation: {
@@ -104,9 +105,13 @@ export interface RealtimeSnapshot {
 
 export type StreamConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline'
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000'
-const WS_URL = API_BASE.replace(/^http/, 'ws') + '/ws/live'
+const RAW_API_BASE = import.meta.env.VITE_API_BASE
+const API_BASE = (RAW_API_BASE ?? (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/$/, '')
+const WS_URL = API_BASE ? `${API_BASE.replace(/^http/, 'ws')}/ws/live` : ''
 const SSE_URL = `${API_BASE}/api/stream`
+const SNAPSHOT_URL = `${API_BASE}/api/snapshot`
+// Serverless hosts (e.g. Vercel) do not keep persistent WebSocket/SSE connections open.
+const USE_SNAPSHOT_POLLING = !import.meta.env.DEV && !RAW_API_BASE
 
 export function useRealtimeStream() {
   const [snapshot, setSnapshot] = useState<RealtimeSnapshot | null>(null)
@@ -118,6 +123,35 @@ export function useRealtimeStream() {
     let ws: WebSocket | null = null
     let es: EventSource | null = null
     let reconnectTimer: number | null = null
+    let pollTimer: number | null = null
+
+    if (USE_SNAPSHOT_POLLING) {
+      const fetchSnapshot = async () => {
+        try {
+          const res = await fetch(SNAPSHOT_URL, { headers: { Accept: 'application/json' } })
+          if (!res.ok) throw new Error(`HTTP ${res.status}`)
+          const data = (await res.json()) as RealtimeSnapshot
+          if (!closed) {
+            retryCount.current = 0
+            setSnapshot(data)
+            setConnection('connected')
+          }
+        } catch {
+          if (!closed) {
+            retryCount.current += 1
+            setConnection(retryCount.current > 2 ? 'offline' : 'reconnecting')
+          }
+        }
+      }
+
+      fetchSnapshot()
+      pollTimer = window.setInterval(fetchSnapshot, 15000)
+
+      return () => {
+        closed = true
+        if (pollTimer) window.clearInterval(pollTimer)
+      }
+    }
 
     const scheduleReconnect = () => {
       if (closed) return
@@ -159,6 +193,10 @@ export function useRealtimeStream() {
 
     const connectWs = () => {
       if (closed) return
+      if (!WS_URL) {
+        connectSseFallback()
+        return
+      }
       setConnection(retryCount.current > 0 ? 'reconnecting' : 'connecting')
       try {
         ws = new WebSocket(WS_URL)
@@ -203,6 +241,7 @@ export function useRealtimeStream() {
     return () => {
       closed = true
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
+      if (pollTimer) window.clearInterval(pollTimer)
       ws?.close()
       es?.close()
     }

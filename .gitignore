@@ -43,3 +43,9 @@ venv/
 
 # Data (keep raw in repo via LFS, ignore processed)
 data/processed/
+
+# Unneeded local markdown notes, walkthroughs, and scratch plans
+/*.md
+!README.md
+docs/
+.superpowers/

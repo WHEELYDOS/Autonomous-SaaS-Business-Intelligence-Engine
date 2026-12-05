@@ -41,7 +41,7 @@ const SPEEDS = [
   { value: 'presentation', label: 'Demo' },
 ]
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000'
+const API_BASE = (import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/$/, '')
 
 export default function SimulationPanel({ collapsed = false }: { collapsed?: boolean }) {
   const { realtime, streamStatus, toast } = useApp()

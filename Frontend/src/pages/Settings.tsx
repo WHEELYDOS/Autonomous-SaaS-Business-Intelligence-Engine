@@ -1,316 +1,276 @@
-import { useState } from 'react'
-import { NavLink, useParams, Navigate } from 'react-router'
+import { useEffect, useState } from 'react'
 import {
+  Shield,
   Bell,
-  Eye,
-  EyeOff,
-  Gauge,
-  Lock,
-  Plug,
-  ShieldCheck,
-  Users,
+  Database,
+  CheckCircle,
+  AlertCircle,
 } from 'lucide-react'
-import { approvers, integrations, thresholds } from '@/data/mock'
+import { api } from '@/lib/api'
 import { useApp } from '@/state/AppState'
-import {
-  Button,
-  Card,
-  CardHeader,
-  Select,
-  StatusPill,
-  Switch,
-  cx,
-} from '@/components/ui'
 
-const sections = [
-  { id: 'approvals', label: 'Approval Guardrails', icon: ShieldCheck },
-  { id: 'thresholds', label: 'Risk Thresholds', icon: Gauge },
-  { id: 'integrations', label: 'Adapters & Endpoints', icon: Plug },
-  { id: 'users', label: 'Operators & Roles', icon: Users },
-  { id: 'notifications', label: 'Alert Channels', icon: Bell },
-]
+/**
+ * SETTINGS PAGE
+ * System configuration synced with backend SQLite settings
+ */
 
-function Approvals() {
-  const { toast } = useApp()
-  const [roles, setRoles] = useState<Record<string, string>>({
-    'UI guide': 'approver',
-    'Targeted email': 'approver',
-    'A/B test': 'approver',
-    'Pricing change': 'admin',
-  })
+export default function Settings() {
+  const { state, setMode: persistMode, toast } = useApp()
+  const [mode, setMode] = useState<'live' | 'dry-run'>(state.mode)
+  const [autoApprove, setAutoApprove] = useState(false)
+  const [emailNotifications, setEmailNotifications] = useState(true)
+  const [riskThreshold, setRiskThreshold] = useState(60)
+  const [mediumThreshold, setMediumThreshold] = useState(30)
+  const [pipelineFrequency, setPipelineFrequency] = useState('daily-06')
+  const [lastRefreshText, setLastRefreshText] = useState(state.lastRun.label)
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+
+  useEffect(() => {
+    setMode(state.mode)
+    setLastRefreshText(state.lastRun.label)
+  }, [state.mode, state.lastRun.label])
+
+  useEffect(() => {
+    if (!state.backendReady) return
+    let cancelled = false
+    api.settings().then((s) => {
+      if (cancelled) return
+      setMode(s.mode === 'live' ? 'live' : 'dry-run')
+      setRiskThreshold(s.thresholds?.high ?? 60)
+      setMediumThreshold(s.thresholds?.medium ?? 30)
+      setPipelineFrequency(s.schedule || 'daily-06')
+    }).catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [state.backendReady])
+
+  const handleSave = async () => {
+    setSaving(true)
+    try {
+      if (state.backendReady) {
+        if (mode !== state.mode) {
+          await persistMode(mode)
+        }
+        await api.setThresholds({
+          high: riskThreshold,
+          medium: Math.min(mediumThreshold, riskThreshold - 10),
+          window_days: 90,
+        })
+        await api.setSchedule(pipelineFrequency)
+      }
+      setSaved(true)
+      toast({ tone: 'success', title: 'Settings saved' })
+      setTimeout(() => setSaved(false), 3000)
+    } catch {
+      toast({ tone: 'error', title: 'Failed to save settings' })
+    } finally {
+      setSaving(false)
+    }
+  }
 
   return (
-    <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm space-y-5">
-      <div className="pb-3 border-b border-white/10">
-        <h2 className="text-base font-bold text-white tracking-tight">Approval Policies & Guardrails</h2>
-        <p className="text-xs text-[#8f9bc3] mt-0.5">Define mandatory sign-off requirements before the Action Agent executes live interventions.</p>
-      </div>
-
-      <div className="flex items-center gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
-        <Lock size={18} className="text-emerald-400 shrink-0" />
-        <div className="flex-1">
-          <p className="text-xs font-bold text-white">Mandatory Human-in-the-Loop Safeguard</p>
-          <p className="text-[11px] text-[#8f9bc3] mt-0.5">
-            Always enforced. The Strategy Agent can recommend actions, but will never dispatch them autonomously without sign-off.
-          </p>
+    <div className="max-w-4xl space-y-6">
+      {/* Execution Mode */}
+      <div className="card">
+        <div className="flex items-center gap-3 mb-4">
+          <div className="p-2 rounded-lg bg-warning-light">
+            <Shield size={20} className="text-warning" />
+          </div>
+          <div>
+            <h2 className="text-lg font-semibold">Execution Mode</h2>
+            <p className="text-sm text-text-2">Control how actions are executed</p>
+          </div>
         </div>
-        <span className="text-xs font-semibold text-emerald-400">Locked On</span>
-      </div>
 
-      <div>
-        <h3 className="text-xs font-bold text-white uppercase tracking-wider mb-2">Role Permissions by Action Type</h3>
-        <ul className="rounded-xl border border-white/10 bg-[#121633] divide-y divide-white/5">
-          {Object.entries(roles).map(([type, role]) => (
-            <li key={type} className="flex items-center justify-between px-4 py-3 text-xs">
-              <span className="font-semibold text-white">{type}</span>
-              <Select
-                label={`Approver role for ${type}`}
-                value={role}
-                onChange={(v) => {
-                  setRoles((r) => ({ ...r, [type]: v }))
-                  toast({ tone: 'success', title: 'Approval rule updated' })
-                }}
-                options={[
-                  { value: 'approver', label: 'Any Approver' },
-                  { value: 'admin', label: 'Administrator Only' },
-                  { value: 'two', label: 'Dual Approvers' },
-                ]}
-              />
-            </li>
-          ))}
-        </ul>
-      </div>
-    </div>
-  )
-}
-
-function Thresholds() {
-  const { toast } = useApp()
-  const [high, setHigh] = useState(thresholds.high)
-  const [med, setMed] = useState(thresholds.medium)
-  const [win, setWin] = useState(thresholds.windowDays)
-  const invalid = med >= high || med < 1 || high > 99
-
-  const field = (label: string, value: number, set: (n: number) => void, suffix: string, hint: string) => (
-    <div className="rounded-xl border border-white/10 bg-[#121633] p-4 space-y-1.5">
-      <span className="text-xs font-bold text-white block">{label}</span>
-      <span className="text-[11px] text-[#8f9bc3] block">{hint}</span>
-      <div className="mt-2 flex items-center gap-2">
-        <input
-          type="number"
-          value={value}
-          onChange={(e) => set(Number(e.target.value))}
-          className="h-8 w-24 rounded-lg border border-white/10 bg-[#161c3d] px-2.5 text-xs text-white focus:outline-none focus:border-blue-500 font-semibold"
-        />
-        <span className="text-xs text-[#8f9bc3]">{suffix}</span>
-      </div>
-    </div>
-  )
-
-  return (
-    <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm space-y-5">
-      <div className="pb-3 border-b border-white/10">
-        <h2 className="text-base font-bold text-white tracking-tight">Risk Tier Cutoffs & Churn Horizon</h2>
-        <p className="text-xs text-[#8f9bc3] mt-0.5">Parameters classifying customers into High, Medium, or Low cancellation risk.</p>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {field('High Risk Tier Threshold', high, setHigh, '%', 'Probability at or above which account is tagged High Risk')}
-        {field('Medium Risk Tier Threshold', med, setMed, '%', 'Probability at or above which account is tagged Medium Risk')}
-        {field('Prediction Forecast Horizon', win, setWin, 'days', 'Forward-looking window used in hazard models')}
-      </div>
-
-      <div className="pt-3 border-t border-white/5 flex items-center justify-between">
-        {invalid ? (
-          <span className="text-xs text-rose-400">Medium cutoff must be lower than High cutoff (between 1 and 99).</span>
-        ) : (
-          <span className="text-xs text-[#8f9bc3]">Changes apply on subsequent ML pipeline iterations.</span>
-        )}
-        <Button
-          variant="primary"
-          size="sm"
-          disabled={invalid}
-          onClick={() => toast({ tone: 'success', title: 'Risk parameters saved' })}
-        >
-          Save Thresholds
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-function Integrations() {
-  const { toast } = useApp()
-  const [items, setItems] = useState(integrations)
-  const [revealed, setRevealed] = useState<string | null>(null)
-
-  return (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-      {items.map((it) => (
-        <div key={it.name} className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-5 shadow-sm space-y-4">
-          <div className="flex items-start justify-between">
+        <div className="space-y-4">
+          <div className="flex items-center justify-between p-4 bg-elevated rounded-lg">
             <div>
-              <h3 className="text-sm font-bold text-white">{it.name}</h3>
-              <p className="text-[11px] text-[#8f9bc3]">{it.purpose}</p>
+              <div className="font-medium mb-1">System Mode</div>
+              <div className="text-sm text-text-2">
+                {mode === 'live'
+                  ? 'Actions are executed immediately when approved'
+                  : 'Actions are simulated without affecting customers'}
+              </div>
             </div>
-            <StatusPill status="OK" label={it.status} />
-          </div>
-
-          <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#121633] px-3 py-2 text-xs">
-            <span className="flex-1 font-mono text-white/80 truncate">
-              {revealed === it.name ? it.credential : `${it.credential.slice(0, 4)}••••${it.credential.slice(-4)}`}
-            </span>
-            <button
-              type="button"
-              onClick={() => setRevealed((r) => (r === it.name ? null : it.name))}
-              className="text-[#8f9bc3] hover:text-white transition-colors cursor-pointer"
-            >
-              {revealed === it.name ? <EyeOff size={13} /> : <Eye size={13} />}
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between text-xs pt-2 border-t border-white/5">
-            <span className="text-[#8f9bc3]">
-              Target: <strong className="text-white">{it.live ? 'Live Cluster' : 'Mock Simulator'}</strong>
-            </span>
-            <div className="flex items-center gap-2 text-[#8f9bc3]">
-              <span>Mock</span>
-              <Switch
-                checked={it.live}
-                label={`${it.name}: live connection`}
-                onChange={(v) => {
-                  setItems((list) => list.map((x) => (x.name === it.name ? { ...x, live: v } : x)))
-                  toast({ tone: 'info', title: `${it.name} switched to ${v ? 'Live' : 'Mock'}` })
-                }}
-              />
-              <span>Live</span>
-            </div>
-          </div>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function UsersRoles() {
-  return (
-    <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm space-y-4">
-      <div className="pb-3 border-b border-white/10 flex items-center justify-between">
-        <div>
-          <h2 className="text-base font-bold text-white tracking-tight">Authorized Operators</h2>
-          <p className="text-xs text-[#8f9bc3] mt-0.5">Personnel credentialed to approve retention interventions.</p>
-        </div>
-        <Button size="sm" variant="secondary">Invite Operator</Button>
-      </div>
-
-      <ul className="rounded-xl border border-white/10 bg-[#121633] divide-y divide-white/5">
-        {approvers.map((u) => (
-          <li key={u.name} className="flex items-center gap-3.5 px-4 py-3 text-xs">
-            <div className="size-8 rounded-full bg-blue-600/30 text-blue-400 border border-blue-500/40 flex items-center justify-center font-bold">
-              {u.initials}
-            </div>
-            <div className="flex-1">
-              <span className="font-semibold text-white block">{u.name}</span>
-              <span className="text-[#8f9bc3] text-[11px]">{u.title} &bull; {u.email}</span>
-            </div>
-            <span className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-white/80">
-              {u.role}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
-}
-
-function Notifications() {
-  const [prefs, setPrefs] = useState({
-    emailPending: true,
-    emailFailed: true,
-    slackPending: false,
-    slackFailed: true,
-    digest: true,
-  })
-  const rows: [keyof typeof prefs, string, string][] = [
-    ['emailPending', 'Email alert when new recommendations are formulated', 'Email'],
-    ['emailFailed', 'Email alert when an action dispatch fails', 'Email'],
-    ['slackPending', 'Post newly formulated interventions to #growth-alerts', 'Slack'],
-    ['slackFailed', 'Post failed delivery events to #growth-alerts', 'Slack'],
-    ['digest', 'Weekly executive retention digest delivered Mondays', 'Email'],
-  ]
-
-  return (
-    <div className="rounded-2xl border border-white/[0.08] bg-[#161c3d] p-6 shadow-sm space-y-4">
-      <div className="pb-3 border-b border-white/10">
-        <h2 className="text-base font-bold text-white tracking-tight">Notification Channels</h2>
-        <p className="text-xs text-[#8f9bc3] mt-0.5">Configure alerting channels for approval requests and pipeline events.</p>
-      </div>
-
-      <ul className="rounded-xl border border-white/10 bg-[#121633] divide-y divide-white/5">
-        {rows.map(([k, label, ch]) => (
-          <li key={k} className="flex items-center justify-between px-4 py-3 text-xs">
-            <div className="flex items-center gap-3">
-              <span className="w-12 font-mono text-[10px] text-[#00e5ff] uppercase">{ch}</span>
-              <span className="font-medium text-white">{label}</span>
-            </div>
-            <Switch
-              checked={prefs[k]}
-              label={label}
-              onChange={(v) => setPrefs((p) => ({ ...p, [k]: v }))}
-            />
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
-}
-
-export default function SettingsPage() {
-  const { section } = useParams()
-  if (!section) return <Navigate to="/settings/approvals" replace />
-  const current = sections.find((s) => s.id === section)
-  if (!current) return <Navigate to="/settings/approvals" replace />
-
-  return (
-    <div className="col-span-12 space-y-6">
-      <div className="pb-1">
-        <h1 className="text-xl font-bold tracking-tight text-white">System Settings & Guardrails</h1>
-        <p className="mt-1 text-xs text-[#8f9bc3]">
-          Configure human-in-the-loop sign-off rules, risk thresholds, and alert endpoints.
-        </p>
-      </div>
-
-      <div className="grid grid-cols-12 gap-6">
-        <nav className="col-span-12 md:col-span-3 space-y-1" aria-label="Settings navigation">
-          {sections.map((s) => {
-            const Icon = s.icon
-            return (
-              <NavLink
-                key={s.id}
-                to={`/settings/${s.id}`}
-                className={({ isActive }) =>
-                  cx(
-                    'flex h-10 items-center gap-3 rounded-xl px-3.5 text-xs font-semibold transition-all',
-                    isActive
-                      ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
-                      : 'text-[#8f9bc3] hover:bg-white/5 hover:text-white',
-                  )
-                }
+            <div className="flex gap-2">
+              <button
+                onClick={() => setMode('dry-run')}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${
+                  mode === 'dry-run'
+                    ? 'bg-success text-white'
+                    : 'bg-surface text-text-2 hover:bg-elevated'
+                }`}
               >
-                <Icon size={16} />
-                <span>{s.label}</span>
-              </NavLink>
-            )
-          })}
-        </nav>
+                Dry Run
+              </button>
+              <button
+                onClick={() => setMode('live')}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${
+                  mode === 'live'
+                    ? 'bg-danger text-white'
+                    : 'bg-surface text-text-2 hover:bg-elevated'
+                }`}
+              >
+                Live
+              </button>
+            </div>
+          </div>
 
-        <div className="col-span-12 md:col-span-9">
-          {section === 'approvals' && <Approvals />}
-          {section === 'thresholds' && <Thresholds />}
-          {section === 'integrations' && <Integrations />}
-          {section === 'users' && <UsersRoles />}
-          {section === 'notifications' && <Notifications />}
+          {mode === 'live' && (
+            <div className="p-4 bg-danger-light rounded-lg border border-danger/30">
+              <div className="flex items-start gap-2">
+                <AlertCircle size={18} className="text-danger mt-0.5" />
+                <div className="text-sm text-text-2">
+                  <span className="font-semibold text-white">Warning:</span> Live mode will execute
+                  approved actions on real customer accounts. Emails and discounts will be sent immediately.
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between p-4 bg-elevated rounded-lg">
+            <div>
+              <div className="font-medium mb-1">Auto-Approve Low-Risk Actions</div>
+              <div className="text-sm text-text-2">
+                Automatically approve actions with confidence {'>'} 90% and cost {'<'} $500/month
+              </div>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoApprove}
+                onChange={(e) => setAutoApprove(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-surface rounded-full peer peer-checked:bg-accent transition-all peer-checked:after:translate-x-5 after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all"></div>
+            </label>
+          </div>
         </div>
+      </div>
+
+      {/* Notifications */}
+      <div className="card">
+        <div className="flex items-center gap-3 mb-4">
+          <div className="p-2 rounded-lg bg-info-light">
+            <Bell size={20} className="text-info" />
+          </div>
+          <div>
+            <h2 className="text-lg font-semibold">Notifications</h2>
+            <p className="text-sm text-text-2">Configure alert preferences</p>
+          </div>
+        </div>
+
+        <div className="space-y-4">
+          <div className="flex items-center justify-between p-4 bg-elevated rounded-lg">
+            <div>
+              <div className="font-medium mb-1">Email Notifications</div>
+              <div className="text-sm text-text-2">
+                Receive emails when new recommendations are available
+              </div>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer">
+              <input
+                type="checkbox"
+                checked={emailNotifications}
+                onChange={(e) => setEmailNotifications(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-surface rounded-full peer peer-checked:bg-accent transition-all peer-checked:after:translate-x-5 after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all"></div>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      {/* Risk Thresholds */}
+      <div className="card">
+        <div className="flex items-center gap-3 mb-4">
+          <div className="p-2 rounded-lg bg-danger-light">
+            <AlertCircle size={20} className="text-danger" />
+          </div>
+          <div>
+            <h2 className="text-lg font-semibold">Risk Thresholds</h2>
+            <p className="text-sm text-text-2">Define when customers are flagged as at-risk</p>
+          </div>
+        </div>
+
+        <div className="space-y-4">
+          <div className="p-4 bg-elevated rounded-lg">
+            <div className="flex items-center justify-between mb-3">
+              <div className="font-medium">Churn Risk Threshold</div>
+              <div className="text-2xl font-bold text-danger">{riskThreshold}%</div>
+            </div>
+            <input
+              type="range"
+              min="50"
+              max="90"
+              value={riskThreshold}
+              onChange={(e) => setRiskThreshold(Number(e.target.value))}
+              className="w-full h-2 bg-surface rounded-lg appearance-none cursor-pointer accent-danger"
+            />
+            <div className="flex justify-between text-xs text-text-3 mt-2">
+              <span>50% (Low)</span>
+              <span>90% (Critical)</span>
+            </div>
+            <div className="text-sm text-text-2 mt-3">
+              Customers with churn probability above {riskThreshold}% will be flagged for intervention
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Data Pipeline */}
+      <div className="card">
+        <div className="flex items-center gap-3 mb-4">
+          <div className="p-2 rounded-lg bg-success-light">
+            <Database size={20} className="text-success" />
+          </div>
+          <div>
+            <h2 className="text-lg font-semibold">Data Pipeline</h2>
+            <p className="text-sm text-text-2">ML model refresh schedule</p>
+          </div>
+        </div>
+
+        <div className="space-y-4">
+          <div className="flex items-center justify-between p-4 bg-elevated rounded-lg">
+            <div>
+              <div className="font-medium mb-1">Refresh Frequency</div>
+              <div className="text-sm text-text-2">How often to re-run the AI analysis</div>
+            </div>
+            <select
+              value={pipelineFrequency}
+              onChange={(e) => setPipelineFrequency(e.target.value)}
+              className="bg-surface border-border"
+            >
+              <option value="hourly">Every Hour</option>
+              <option value="daily-06">Daily (6 AM)</option>
+              <option value="weekly">Weekly (Monday)</option>
+            </select>
+          </div>
+
+          <div className="p-3 bg-info-light rounded-lg border border-info/30">
+            <div className="text-sm text-text-2">
+              Last pipeline sync: <span className="font-medium text-white">{lastRefreshText}</span> • Schedule:{' '}
+              <span className="font-medium text-white">
+                {pipelineFrequency === 'hourly' ? 'Hourly' : pipelineFrequency === 'weekly' ? 'Weekly (Mon)' : 'Daily (6:00 AM)'}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Save Button */}
+      <div className="flex items-center justify-end gap-3">
+        {saved && (
+          <div className="flex items-center gap-2 text-success">
+            <CheckCircle size={18} />
+            <span className="text-sm font-medium">Settings saved successfully</span>
+          </div>
+        )}
+        <button onClick={handleSave} disabled={saving} className="btn btn-primary">
+          {saving ? 'Saving...' : 'Save Changes'}
+        </button>
       </div>
     </div>
   )

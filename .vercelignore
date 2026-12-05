@@ -1,0 +1,20 @@
+Frontend/node_modules
+Frontend/dist
+Frontend/.env
+.env*
+.venv
+venv
+__pycache__
+*.pyc
+.git
+Dataset
+logs
+notebooks
+testing_ui
+Synopsis
+docs
+.superpowers
+Action agent
+*.bat
+start_dev.py
+requirements-ml.txt

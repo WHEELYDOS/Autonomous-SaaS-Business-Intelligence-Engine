@@ -9,10 +9,15 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
+import csv
 import json
 import math
+import os
+import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 import uuid
 from collections import Counter
@@ -20,8 +25,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -29,7 +35,30 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PIPELINE_OUTPUT = PROJECT_ROOT / "data" / "pipeline_output.json"
-DB_PATH = PROJECT_ROOT / "data" / "runs.db"
+
+
+def _resolve_db_path() -> Path:
+    """Use repo SQLite DB locally; fall back to /tmp on read-only serverless filesystems."""
+    seed_db = PROJECT_ROOT / "data" / "runs.db"
+    data_dir = seed_db.parent
+    local_writable = (not os.environ.get("VERCEL")) and (
+        (data_dir.exists() and os.access(data_dir, os.W_OK))
+        or (not data_dir.exists() and os.access(PROJECT_ROOT, os.W_OK))
+    )
+    if local_writable:
+        return seed_db
+
+    tmp_db = Path(tempfile.gettempdir()) / "saas_bi_runs.db"
+    if seed_db.exists() and not tmp_db.exists():
+        try:
+            shutil.copy2(seed_db, tmp_db)
+        except Exception:
+            pass
+    return tmp_db
+
+
+DB_PATH = _resolve_db_path()
+_SERVER_BOOT_ID = os.environ.get("BI_SERVER_BOOT_ID") or uuid.uuid4().hex
 
 # Make project root importable so we can import the action_agent
 if str(PROJECT_ROOT) not in sys.path:
@@ -60,6 +89,23 @@ def _init_db():
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS approvals (
+            approval_id TEXT PRIMARY KEY,
+            recommendation_id TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            decided_by TEXT NOT NULL,
+            decided_at TEXT NOT NULL,
+            reject_reason TEXT,
+            approval_method TEXT DEFAULT 'manual',
+            ai_justification TEXT,
+            action_result_json TEXT,
+            segment_label TEXT,
+            segment_id INTEGER,
+            estimated_impact REAL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
     # Ensure default settings exist
@@ -106,7 +152,107 @@ _cache: dict[str, Any] = {
     "loaded_at": None,
     "recommendation_statuses": {},  # rec_id -> { status, decided_at, audit_id?, ... }
     "action_log": [],  # Chronological action log entries
+    "raw_customers": {},  # customer_id -> { mrr, tenure, plan, churn }
+    "feature_stats": {},  # feature_name -> { naive_pts, adoption_pct }
 }
+
+_sim_state: dict[str, Any] = {
+    "scenario": "normal",
+    "interval_seconds": 2,
+    "intensity": 1.0,
+    "target_segment": "all",
+    "speed_preset": "normal",
+    "presentation_mode": False,
+    "is_running": True,
+    "watermark_timestamp": None,
+    "event_count": 0,
+    "last_event_time": None,
+    "last_action_event": None,
+    "trends": [],
+}
+
+
+def _load_raw_dataset_details(data: dict[str, Any]) -> None:
+    """Load exact per-customer values and genuine naive feature stats from raw CSV if available."""
+    raw_customers: dict[str, dict[str, Any]] = {}
+    feature_stats: dict[str, dict[str, Any]] = {}
+
+    data_path_str = data.get("pipeline_metadata", {}).get("data_path")
+    if data_path_str:
+        normalized_path = str(data_path_str).replace("\\", "/")
+        csv_path = Path(normalized_path)
+        if not csv_path.is_absolute():
+            csv_path = PROJECT_ROOT / csv_path
+        if not csv_path.exists():
+            fallback_csv = PROJECT_ROOT / "data" / "raw" / normalized_path.rsplit("/", 1)[-1]
+            if fallback_csv.exists():
+                csv_path = fallback_csv
+        if csv_path.exists():
+            try:
+                treatment_counts: dict[str, list[int]] = {}
+                # [treated_retained, treated_total, control_retained, control_total]
+                with open(csv_path, "r", encoding="utf-8") as cf:
+                    reader = csv.DictReader(cf)
+                    for row in reader:
+                        cid = row.get("customerID")
+                        if not cid:
+                            continue
+                        try:
+                            mrr_val = float(row.get("MonthlyCharges") or 0.0)
+                        except ValueError:
+                            mrr_val = 0.0
+                        try:
+                            tenure_val = int(float(row.get("tenure") or 0))
+                        except ValueError:
+                            tenure_val = 0
+                        plan_val = row.get("Contract") or None
+                        retained = 0 if str(row.get("Churn", "")).strip().lower() == "yes" else 1
+
+                        raw_customers[cid] = {
+                            "mrr": round(mrr_val, 2),
+                            "tenure": tenure_val,
+                            "plan": plan_val,
+                            "retained": retained,
+                        }
+
+                        treatments = {
+                            "OnlineSecurity": row.get("OnlineSecurity") == "Yes",
+                            "TechSupport": row.get("TechSupport") == "Yes",
+                            "OnlineBackup": row.get("OnlineBackup") == "Yes",
+                            "DeviceProtection": row.get("DeviceProtection") == "Yes",
+                            "StreamingTV": row.get("StreamingTV") == "Yes",
+                            "StreamingMovies": row.get("StreamingMovies") == "Yes",
+                            "PaperlessBilling": row.get("PaperlessBilling") == "Yes",
+                            "MultipleLines": row.get("MultipleLines") == "Yes",
+                            "FiberOptic": row.get("InternetService") == "Fiber optic",
+                            "LongTermContract": row.get("Contract") != "Month-to-month",
+                        }
+                        for fname, is_treated in treatments.items():
+                            counts = treatment_counts.setdefault(fname, [0, 0, 0, 0])
+                            if is_treated:
+                                counts[0] += retained
+                                counts[1] += 1
+                            else:
+                                counts[2] += retained
+                                counts[3] += 1
+
+                total_rows = len(raw_customers)
+                for fname, (t_ret, t_tot, c_ret, c_tot) in treatment_counts.items():
+                    if t_tot > 0 and c_tot > 0:
+                        naive_pts = round(((t_ret / t_tot) - (c_ret / c_tot)) * 100, 1)
+                    else:
+                        naive_pts = 0.0
+                    adoption_pct = round((t_tot / total_rows) * 100, 1) if total_rows > 0 else 0.0
+                    feature_stats[fname] = {
+                        "naive_pts": naive_pts,
+                        "adoption_pct": adoption_pct,
+                    }
+            except Exception:
+                raw_customers = {}
+                feature_stats = {}
+
+    _cache["raw_customers"] = raw_customers
+    _cache["feature_stats"] = feature_stats
 
 
 def _load_pipeline_output() -> dict[str, Any]:
@@ -119,6 +265,7 @@ def _load_pipeline_output() -> dict[str, Any]:
 
     _cache["pipeline_output"] = data
     _cache["loaded_at"] = datetime.now(timezone.utc).isoformat()
+    _load_raw_dataset_details(data)
     return data
 
 
@@ -165,10 +312,23 @@ def _seed_initial_run():
     conn.close()
 
 
+def _clear_prototype_approvals() -> None:
+    """Clear prototype approval history and cached action state on server startup."""
+    _cache["recommendation_statuses"] = {}
+    _cache["action_log"] = []
+    _sim_state["last_action_event"] = None
+    if DB_PATH.exists():
+        conn = sqlite3.connect(str(DB_PATH))
+        conn.execute("DELETE FROM approvals")
+        conn.commit()
+        conn.close()
+
+
 # Load on startup
 @app.on_event("startup")
 async def startup_load():
     try:
+        _clear_prototype_approvals()
         _load_pipeline_output()
         _seed_initial_run()
     except FileNotFoundError:
@@ -233,15 +393,25 @@ def _risk_level(score: float, thresholds: dict) -> str:
 # Helper: aggregate churn risk per cluster
 # ---------------------------------------------------------------------------
 
-def _aggregate_churn_by_cluster(pipeline: dict) -> dict[int, dict]:
+def _customer_mrr(cid: str, centroid: dict[str, Any]) -> float:
+    """Return exact customer MonthlyCharges when available, else cluster centroid MRR."""
+    raw = _cache.get("raw_customers", {}).get(cid)
+    if raw is not None:
+        return float(raw["mrr"])
+    return float(centroid.get("mrr", centroid.get("avg_monthly_spend", 0)) or 0)
+
+
+def _aggregate_churn_by_cluster(pipeline: dict, thresholds: Optional[dict] = None) -> dict[int, dict]:
     """Join churn predictions to cluster assignments, return per-cluster aggregates."""
     behavior = pipeline["user_behavior"]
     churn = pipeline["churn_prediction"]
+    if thresholds is None:
+        thresholds = _get_thresholds()
+    medium_threshold = thresholds.get("medium", 30) / 100
 
-    # Build customer -> cluster map
     cust_cluster = {c["customer_id"]: c["cluster_id"] for c in behavior["customer_clusters"]}
+    profiles = {p["cluster_id"]: p for p in behavior["cluster_profiles"]}
 
-    # Accumulate per cluster
     clusters: dict[int, dict] = {}
     for pred in churn["predictions"]:
         cid = pred["customer_id"]
@@ -255,45 +425,62 @@ def _aggregate_churn_by_cluster(pipeline: dict) -> dict[int, dict]:
                 "hazard_rates": [],
                 "reasons": {},
                 "mrr_values": [],
+                "mrr_at_risk": 0.0,
                 "customer_ids": [],
             }
         bucket = clusters[clust]
+        centroid = profiles.get(clust, {}).get("centroid_features", {})
+        mrr_val = _customer_mrr(cid, centroid)
         bucket["risk_scores"].append(pred["risk_score"])
         bucket["survival_6m"].append(pred["survival_probability_6m"])
         bucket["hazard_rates"].append(pred["hazard_rate"])
+        bucket["mrr_values"].append(mrr_val)
+        if pred["risk_score"] >= medium_threshold:
+            bucket["mrr_at_risk"] += pred["risk_score"] * mrr_val
         bucket["customer_ids"].append(cid)
         reason = pred.get("churn_reason", "unknown")
         bucket["reasons"][reason] = bucket["reasons"].get(reason, 0) + 1
 
-    # Compute means
     result = {}
     for cid, bucket in clusters.items():
         n = len(bucket["risk_scores"])
+        total_seg_mrr = sum(bucket["mrr_values"])
         result[cid] = {
             "mean_risk_score": round(sum(bucket["risk_scores"]) / n, 4) if n else 0,
             "mean_survival_6m": round(sum(bucket["survival_6m"]) / n, 4) if n else 0,
             "mean_hazard_rate": round(sum(bucket["hazard_rates"]) / n, 4) if n else 0,
             "churn_reason_distribution": bucket["reasons"],
-            "at_risk_count": sum(1 for s in bucket["risk_scores"] if s >= 0.30),
+            "at_risk_count": sum(1 for s in bucket["risk_scores"] if s >= medium_threshold),
+            "total_mrr": round(total_seg_mrr, 2),
+            "avg_mrr": round(total_seg_mrr / n, 2) if n else 0,
+            "mrr_at_risk": round(bucket["mrr_at_risk"], 0),
             "customer_ids": bucket["customer_ids"],
         }
     return result
+
+
+def _median_days_for_pred(pred: dict[str, Any]) -> int:
+    """Convert Cox PH median survival time (months) to days, or derive from 6m survival if censored."""
+    median_months = pred.get("median_survival_time", None)
+    if median_months is not None and median_months > 0:
+        return max(1, round(float(median_months) * 30))
+    s6m = max(float(pred.get("survival_probability_6m", 0.95)), 0.001)
+    lam = max(-math.log(s6m) / 180.0, 1e-4)
+    return min(2160, max(1, round(math.log(2) / lam)))
 
 
 def _build_customer_list(pipeline: dict, thresholds: dict) -> list[dict]:
     """Build a flattened list of customers with risk info joined from all agents."""
     behavior = pipeline["user_behavior"]
     churn = pipeline["churn_prediction"]
+    raw_map = _cache.get("raw_customers", {})
 
-    # Build customer -> cluster map
     cust_cluster = {}
     for c in behavior["customer_clusters"]:
         cust_cluster[c["customer_id"]] = c["cluster_id"]
 
-    # Build cluster profiles map
     profiles = {p["cluster_id"]: p for p in behavior["cluster_profiles"]}
 
-    # Build feature importances for top drivers
     feat_imp = churn.get("feature_importances", {})
     sorted_features = sorted(feat_imp.items(), key=lambda x: x[1], reverse=True)
     top_features = [f[0] for f in sorted_features[:5]]
@@ -307,26 +494,27 @@ def _build_customer_list(pipeline: dict, thresholds: dict) -> list[dict]:
         risk_score = pred["risk_score"]
         level = _risk_level(risk_score, thresholds)
 
-        # Compute median survival time and range
-        median_days = pred.get("median_survival_time", None)
-        days_lo = int(median_days * 0.55) if median_days else None
-        days_hi = int(median_days * 1.55) if median_days else None
+        median_days = _median_days_for_pred(pred)
+        days_lo = max(1, int(median_days * 0.55))
+        days_hi = max(days_lo + 1, int(median_days * 1.55))
 
-        # Derive MRR from centroid if available
         centroid = profile.get("centroid_features", {})
-        mrr = round(centroid.get("mrr", centroid.get("avg_monthly_spend", 0)), 2)
+        raw = raw_map.get(cid)
+        mrr = round(raw["mrr"], 2) if raw else round(centroid.get("mrr", centroid.get("avg_monthly_spend", 0)), 2)
+        tenure_months = raw["tenure"] if raw else round(centroid.get("tenure_months", 0))
+        plan = raw["plan"] if raw else None
 
         customers.append({
             "customer_id": cid,
-            "name": cid,  # No real names in telco data — use ID
+            "name": cid,  # Telco dataset uses customerID
             "segment_id": cluster_id,
             "segment_label": profile.get("label", f"Cluster {cluster_id}"),
-            "plan": None,  # Not available in telco dataset
-            "tenure_months": round(centroid.get("tenure_months", 0)),
+            "plan": plan,
+            "tenure_months": tenure_months,
             "mrr": mrr,
             "risk_score": round(risk_score * 100, 1),
             "risk_level": level,
-            "days": int(median_days) if median_days else None,
+            "days": median_days,
             "days_lo": days_lo,
             "days_hi": days_hi,
             "reason": pred.get("churn_reason", "unknown"),
@@ -349,6 +537,7 @@ async def get_status():
     mode = _get_setting("mode")
     return {
         "status": "ok",
+        "boot_id": _SERVER_BOOT_ID,
         "loaded_at": _cache["loaded_at"],
         "pipeline_metadata": pipeline.get("pipeline_metadata", {}),
         "mode": mode,
@@ -367,44 +556,44 @@ async def get_overview():
     predictions = churn["predictions"]
     n_accounts = len(predictions)
 
-    # Compute MRR from cluster centroids (weighted by cluster size)
-    profiles = behavior["cluster_profiles"]
-    total_mrr = 0
-    for p in profiles:
-        centroid = p.get("centroid_features", {})
-        mrr_per = centroid.get("mrr", centroid.get("avg_monthly_spend", 0))
-        total_mrr += mrr_per * p["size"]
-    total_mrr = round(total_mrr, 0)
-
-    # At-risk: accounts with risk >= medium threshold
-    medium_threshold = thresholds.get("medium", 30) / 100
-    at_risk = [p for p in predictions if p["risk_score"] >= medium_threshold]
-    n_at_risk = len(at_risk)
-
-    # MRR at risk: risk_score * mrr per customer
-    # We approximate MRR per customer from their cluster centroid
     cust_cluster = {c["customer_id"]: c["cluster_id"] for c in behavior["customer_clusters"]}
+    profiles = behavior["cluster_profiles"]
     profile_map = {p["cluster_id"]: p for p in profiles}
-    mrr_at_risk = 0
-    for p in at_risk:
+
+    medium_threshold = thresholds.get("medium", 30) / 100
+    high_threshold = thresholds.get("high", 60) / 100
+
+    total_mrr = 0.0
+    mrr_at_risk = 0.0
+    n_at_risk = 0
+    n_high = 0
+    n_medium = 0
+    churn_90_prob_sum = 0.0
+
+    for p in predictions:
         cid = p["customer_id"]
         cluster = cust_cluster.get(cid)
-        if cluster is not None and cluster in profile_map:
-            centroid = profile_map[cluster].get("centroid_features", {})
-            mrr = centroid.get("mrr", centroid.get("avg_monthly_spend", 0))
-            mrr_at_risk += p["risk_score"] * mrr
+        centroid = profile_map[cluster].get("centroid_features", {}) if cluster is not None and cluster in profile_map else {}
+        cust_mrr = _customer_mrr(cid, centroid)
+        total_mrr += cust_mrr
 
+        score = p["risk_score"]
+        if score >= medium_threshold:
+            n_at_risk += 1
+            mrr_at_risk += score * cust_mrr
+        if score >= high_threshold:
+            n_high += 1
+        elif score >= medium_threshold:
+            n_medium += 1
+
+        s6m = max(p.get("survival_probability_6m", 1.0), 0.001)
+        lam = -math.log(s6m) / 180.0
+        churn_90_prob_sum += 1.0 - math.exp(-lam * 90.0)
+
+    total_mrr = round(total_mrr, 0)
     mrr_at_risk = round(mrr_at_risk, 0)
     mrr_at_risk_share = round((mrr_at_risk / total_mrr) * 100, 1) if total_mrr > 0 else 0
-
-    # 90-day churn rate from survival probabilities
-    avg_survival_6m = sum(p["survival_probability_6m"] for p in predictions) / n_accounts if n_accounts else 1
-    churn_90 = round((1 - avg_survival_6m) * 100, 1)
-
-    # Risk distribution
-    high_threshold = thresholds.get("high", 60) / 100
-    n_high = sum(1 for p in predictions if p["risk_score"] >= high_threshold)
-    n_medium = sum(1 for p in predictions if medium_threshold <= p["risk_score"] < high_threshold)
+    churn_90 = round((churn_90_prob_sum / n_accounts) * 100, 1) if n_accounts else 0
     n_low = n_accounts - n_high - n_medium
 
     # Pending approvals
@@ -414,8 +603,11 @@ async def get_overview():
         if _cache["recommendation_statuses"].get(r["recommendation_id"], {}).get("status", "pending") == "pending"
     )
 
-    # Actions executed from log
-    actions_executed = len([a for a in _cache["action_log"] if a.get("status") in ("executed", "dry-run")])
+    # Actions executed from log (case-insensitive status match)
+    actions_executed = len([
+        a for a in _cache["action_log"]
+        if str(a.get("status", "")).lower() in ("executed", "dry-run")
+    ])
 
     return {
         "accounts": n_accounts,
@@ -444,8 +636,8 @@ async def get_segments():
     """Return cluster summaries with aggregate churn risk (User Behavior + Churn joined)."""
     pipeline = _get_pipeline()
     profiles = pipeline["user_behavior"]["cluster_profiles"]
-    churn_agg = _aggregate_churn_by_cluster(pipeline)
     thresholds = _get_thresholds()
+    churn_agg = _aggregate_churn_by_cluster(pipeline, thresholds)
 
     # Generate stable colors for segments
     colors = ["#8B7FD6", "#4FB3BF", "#C77DB0", "#B8A06A", "#7F9CB5", "#6BAF7E", "#D4836D"]
@@ -458,11 +650,11 @@ async def get_segments():
         size = p["size"]
         at_risk = agg.get("at_risk_count", 0)
 
-        # Compute MRR at risk for this segment
+        # Exact MRR & MRR at risk for this segment (falls back to centroid if CSV absent)
         centroid = p.get("centroid_features", {})
         mrr_per = centroid.get("mrr", centroid.get("avg_monthly_spend", 0))
-        avg_mrr = round(mrr_per, 2)
-        mrr_at_risk = round(mrr_per * mean_risk * size, 0)
+        avg_mrr = agg.get("avg_mrr") or round(mrr_per, 2)
+        mrr_at_risk = agg.get("mrr_at_risk") if "mrr_at_risk" in agg else round(mrr_per * mean_risk * size, 0)
 
         risk_level = _risk_level(mean_risk, thresholds)
 
@@ -542,12 +734,11 @@ async def get_churn_risk():
     predictions = churn["predictions"]
     n_accounts = len(predictions)
 
-    # Expected cancellations at 30/60/90 days from survival curves
+    # Expected cancellations at 30/60/90 days calibrated from 6-month (180d) Cox PH survival probability
     cancellations = []
     for window in [30, 60, 90]:
-        # Use hazard rate to estimate expected cancellations
         expected = sum(
-            1 - math.exp(-p["hazard_rate"] / 365 * window)
+            1.0 - math.exp(-(-math.log(max(p["survival_probability_6m"], 0.001)) / 180.0) * window)
             for p in predictions
         )
         cancellations.append({
@@ -555,8 +746,9 @@ async def get_churn_risk():
             "accounts": round(expected),
         })
 
-    # Churn reasons distribution
-    reason_counts = Counter(p.get("churn_reason", "unknown") for p in predictions if p["risk_score"] >= 0.30)
+    # Churn reasons distribution among at-risk accounts
+    medium_threshold = thresholds.get("medium", 30) / 100
+    reason_counts = Counter(p.get("churn_reason", "unknown") for p in predictions if p["risk_score"] >= medium_threshold)
     total_reasons = sum(reason_counts.values())
     churn_reasons = []
     reason_details = {
@@ -575,17 +767,21 @@ async def get_churn_risk():
 
     # Survival curves per segment
     profiles = behavior["cluster_profiles"]
-    churn_agg = _aggregate_churn_by_cluster(pipeline)
+    churn_agg = _aggregate_churn_by_cluster(pipeline, thresholds)
 
-    # Build overall survival curve
-    avg_survival_6m = sum(p["survival_probability_6m"] for p in predictions) / n_accounts if n_accounts else 1
-    overall_lambda = -math.log(max(avg_survival_6m, 0.001)) / 180
-
+    # Build overall survival curve consistent with per-customer 6m survival
     survival_days = list(range(0, 195, 15))
     survival_data = []
     for day in survival_days:
         row: dict[str, Any] = {"day": day}
-        row["overall"] = round(math.exp(-overall_lambda * day) * 100, 1)
+        if n_accounts:
+            overall_surv = sum(
+                math.exp(-(-math.log(max(p["survival_probability_6m"], 0.001)) / 180.0) * day)
+                for p in predictions
+            ) / n_accounts
+        else:
+            overall_surv = 1.0
+        row["overall"] = round(overall_surv * 100, 1)
         for p in profiles:
             cid = p["cluster_id"]
             agg = churn_agg.get(cid, {})
@@ -594,22 +790,20 @@ async def get_churn_risk():
             row[p["label"]] = round(math.exp(-lam * day) * 100, 1)
         survival_data.append(row)
 
-    # MRR at risk
+    # MRR at risk from exact customer MRRs
     cust_cluster = {c["customer_id"]: c["cluster_id"] for c in behavior["customer_clusters"]}
     profile_map = {p["cluster_id"]: p for p in profiles}
-    at_risk_preds = [p for p in predictions if p["risk_score"] >= thresholds.get("medium", 30) / 100]
-    mrr_at_risk = 0
-    total_mrr = 0
-    for p in profiles:
-        centroid = p.get("centroid_features", {})
-        mrr = centroid.get("mrr", centroid.get("avg_monthly_spend", 0))
-        total_mrr += mrr * p["size"]
-    for p in at_risk_preds:
-        cluster = cust_cluster.get(p["customer_id"])
-        if cluster is not None and cluster in profile_map:
-            centroid = profile_map[cluster].get("centroid_features", {})
-            mrr = centroid.get("mrr", centroid.get("avg_monthly_spend", 0))
-            mrr_at_risk += p["risk_score"] * mrr
+    at_risk_preds = [p for p in predictions if p["risk_score"] >= medium_threshold]
+    mrr_at_risk = 0.0
+    total_mrr = 0.0
+    for p in predictions:
+        cid = p["customer_id"]
+        cluster = cust_cluster.get(cid)
+        centroid = profile_map[cluster].get("centroid_features", {}) if cluster is not None and cluster in profile_map else {}
+        cust_mrr = _customer_mrr(cid, centroid)
+        total_mrr += cust_mrr
+        if p["risk_score"] >= medium_threshold:
+            mrr_at_risk += p["risk_score"] * cust_mrr
 
     return {
         "accounts": n_accounts,
@@ -723,41 +917,44 @@ async def get_customer_detail(customer_id: str):
 
 @app.get("/api/features")
 async def get_feature_impacts():
-    """Return ranked causal feature impacts from Feature Analysis, with naive baselines."""
+    """Return ranked causal feature impacts from Feature Analysis, with genuine dataset baselines."""
     pipeline = _get_pipeline()
     effects = pipeline["feature_analysis"]["effects"]
     churn = pipeline["churn_prediction"]
-
-    # Compute naive correlations for comparison
-    # Naive = simple difference in churn rate between users and non-users of each feature
-    # For telco data, we can approximate this from feature importances
     feat_imp = churn.get("feature_importances", {})
+    feat_stats = _cache.get("feature_stats", {})
 
     result = []
     for e in effects:
         feature_name = e["feature_name"]
         ate = e["ate"]
+        stats = feat_stats.get(feature_name)
 
-        # Naive baseline: scale the feature importance as a proxy
-        # The naive correlation tends to overstate the causal effect
-        importance = feat_imp.get(feature_name, 0)
-        naive = round(abs(ate) * 1.4 + importance * 20, 1)  # Approximate naive overestimate
+        if stats is not None:
+            naive = stats["naive_pts"]
+            adoption = f"{stats['adoption_pct']}% of accounts"
+            sample_labeled = ["responding"]
+        else:
+            importance = feat_imp.get(feature_name, 0)
+            naive = round(ate * 100 + (importance * 10 if ate >= 0 else -importance * 10), 1)
+            adoption = None
+            sample_labeled = ["adoption", "responding"]
 
         result.append({
             "id": feature_name.lower().replace(" ", "-").replace("_", "-"),
             "name": e.get("treatment_description", feature_name),
             "feature_name": feature_name,
-            "lift": round(ate * 100, 1),  # Convert to percentage points
+            "lift": round(ate * 100, 1),  # Convert to percentage points (preserves sign)
             "lo": round(e["ci_lower"] * 100, 1),
             "hi": round(e["ci_upper"] * 100, 1),
             "naive": naive,
             "significant": e["is_significant"],
             "p_value": e.get("p_value"),
             "sample_size": pipeline["feature_analysis"].get("n_samples", 0),
-            "adoption": None,  # Not derivable from current data — sample-labeled
-            "responding": [],  # Needs per-segment breakdown — sample-labeled
+            "adoption": adoption,
+            "responding": [],
             "explanation": f"{'Significant' if e['is_significant'] else 'Not significant'} effect. ATE = {round(ate, 4)}, 95% CI [{round(e['ci_lower'], 4)}, {round(e['ci_upper'], 4)}].",
-            "_sample_labeled": ["adoption", "responding"],
+            "_sample_labeled": sample_labeled,
         })
 
     # Ranked by |ATE| descending
@@ -770,6 +967,7 @@ async def get_recommendations():
     """Return current Strategy Agent recommendations with their approval status."""
     pipeline = _get_pipeline()
     recs = pipeline["strategy"]["recommendations"]
+    profiles = {p["cluster_id"]: p for p in pipeline["user_behavior"]["cluster_profiles"]}
     mode = _get_setting("mode")
 
     result = []
@@ -807,8 +1005,14 @@ async def get_recommendations():
         if seg_risk.get("mean_risk_score"):
             evidence.append({"label": "Segment mean risk", "value": f"{round(seg_risk['mean_risk_score'] * 100, 1)}%"})
 
-        # Compute estimated MRR retained
+        # Compute genuine estimated MRR retained from segment average MRR * retained accounts
         est_impact = r.get("estimated_impact", 0)
+        seg_id = seg_risk.get("segment_id")
+        seg_profile = profiles.get(seg_id, {}) if seg_id is not None else {}
+        seg_centroid = seg_profile.get("centroid_features", {})
+        seg_avg_mrr = seg_centroid.get("mrr", seg_centroid.get("avg_monthly_spend", 64.76))
+        expected_saved = round(abs(est_impact))
+        mrr_retained = round(abs(est_impact) * seg_avg_mrr, 0)
 
         result.append({
             "recommendation_id": rec_id,
@@ -818,12 +1022,14 @@ async def get_recommendations():
             "action_type": action_type_map.get(r.get("action_type", ""), r.get("action_type", "")),
             "action_parameters": r.get("action_parameters", {}),
             "segment_label": r.get("segment_label", ""),
-            "segment_id": seg_risk.get("segment_id"),
+            "segment_id": seg_id,
+            "accounts": seg_risk.get("segment_size", 0),
+            "expected_saved": expected_saved,
             "justification": r.get("justification", ""),
             "confidence_score": conf_score,
             "confidence": confidence,
             "estimated_impact": est_impact,
-            "mrr_retained": round(abs(est_impact) * 10, 0),  # Approximate
+            "mrr_retained": mrr_retained,
             "urgency": r.get("urgency", "medium"),
             "segment_risk": seg_risk,
             "causal_evidence": causal,
@@ -923,23 +1129,51 @@ async def decide_recommendation(req: ApprovalRequest):
             "timestamp": decided_at,
         }
 
-    # Record the status
+    # Generate approval_id
+    approval_id = f"apr-{uuid.uuid4().hex[:12]}"
+
+    # Record the status in cache
     _cache["recommendation_statuses"][req.recommendation_id] = {
         "status": req.decision,
         "decided_at": decided_at,
         "decided_by": approver,
-        "audit_id": audit_id,
+        "audit_id": audit_id or approval_id,
         "action_result": action_result,
         "reason": req.reason,
         "idempotency_key": req.idempotency_key,
     }
 
+    # Insert approval record into database
+    seg_risk = rec.get("segment_risk", {})
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.execute("""
+        INSERT INTO approvals (
+            approval_id, recommendation_id, decision, decided_by, decided_at,
+            reject_reason, approval_method, ai_justification, action_result_json,
+            segment_label, segment_id, estimated_impact
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        approval_id,
+        req.recommendation_id,
+        req.decision,
+        approver,
+        decided_at,
+        req.reason,
+        "manual",  # Default to manual; will be "auto" when auto-approve is implemented
+        rec.get("justification", ""),
+        json.dumps(action_result) if action_result else None,
+        rec.get("segment_label", ""),
+        seg_risk.get("segment_id"),
+        rec.get("estimated_impact", 0),
+    ))
+    conn.commit()
+    conn.close()
+
     # Add to action log
     if is_approved:
-        seg_risk = rec.get("segment_risk", {})
         _cache["action_log"].insert(0, {
             "id": f"L-{req.recommendation_id}-{int(time.time())}",
-            "time": "just now",
+            "time": decided_at,
             "recommendation": rec.get("justification", "")[:60],
             "rec_id": req.recommendation_id,
             "type": rec.get("action_type", ""),
@@ -953,6 +1187,7 @@ async def decide_recommendation(req: ApprovalRequest):
             "payload": rec.get("action_parameters", {}),
             "decided_at": decided_at,
         })
+    _sim_state["last_action_event"] = decided_at
 
     return ApprovalResponse(
         recommendation_id=req.recommendation_id,
@@ -1139,12 +1374,122 @@ async def set_schedule(body: dict):
     return {"schedule": schedule}
 
 
+@app.get("/api/approvals")
+async def get_approvals(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    decision: Optional[str] = Query(None, pattern="^(approved|rejected)$"),
+    approver: Optional[str] = Query(None),
+    segment: Optional[str] = Query(None),
+    approval_method: Optional[str] = Query(None, pattern="^(manual|auto)$"),
+):
+    """Return paginated approval history with filters."""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+
+    # Build WHERE clauses
+    where_clauses = []
+    params = []
+
+    if date_from:
+        where_clauses.append("decided_at >= ?")
+        params.append(date_from)
+    if date_to:
+        where_clauses.append("decided_at <= ?")
+        params.append(date_to)
+    if decision:
+        where_clauses.append("decision = ?")
+        params.append(decision)
+    if approver:
+        where_clauses.append("decided_by = ?")
+        params.append(approver)
+    if segment:
+        where_clauses.append("segment_label LIKE ?")
+        params.append(f"%{segment}%")
+    if approval_method:
+        where_clauses.append("approval_method = ?")
+        params.append(approval_method)
+
+    where_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
+
+    # Count total and summary across all matching rows
+    count_query = f"SELECT COUNT(*) FROM approvals WHERE {where_sql}"
+    total = conn.execute(count_query, params).fetchone()[0]
+
+    summary_query = f"""
+        SELECT
+            SUM(CASE WHEN decision = 'approved' THEN 1 ELSE 0 END) AS approved_count,
+            SUM(CASE WHEN decision = 'rejected' THEN 1 ELSE 0 END) AS rejected_count,
+            SUM(CASE WHEN approval_method = 'auto' THEN 1 ELSE 0 END) AS auto_count,
+            SUM(CASE WHEN approval_method = 'manual' THEN 1 ELSE 0 END) AS manual_count
+        FROM approvals WHERE {where_sql}
+    """
+    summary_row = conn.execute(summary_query, params).fetchone()
+    summary = {
+        "total": total,
+        "approved": int(summary_row["approved_count"] or 0),
+        "rejected": int(summary_row["rejected_count"] or 0),
+        "auto": int(summary_row["auto_count"] or 0),
+        "manual": int(summary_row["manual_count"] or 0),
+    }
+
+    # Fetch paginated results
+    offset = (page - 1) * page_size
+    query = f"""
+        SELECT * FROM approvals
+        WHERE {where_sql}
+        ORDER BY decided_at DESC
+        LIMIT ? OFFSET ?
+    """
+    rows = conn.execute(query, params + [page_size, offset]).fetchall()
+    conn.close()
+
+    history = []
+    for row in rows:
+        action_result = None
+        if row["action_result_json"]:
+            try:
+                action_result = json.loads(row["action_result_json"])
+            except:
+                pass
+
+        history.append({
+            "approval_id": row["approval_id"],
+            "recommendation_id": row["recommendation_id"],
+            "decision": row["decision"],
+            "decided_by": row["decided_by"],
+            "decided_at": row["decided_at"],
+            "reject_reason": row["reject_reason"],
+            "approval_method": row["approval_method"],
+            "ai_justification": row["ai_justification"],
+            "segment_label": row["segment_label"],
+            "segment_id": row["segment_id"],
+            "estimated_impact": row["estimated_impact"],
+            "action_status": action_result.get("status") if action_result else None,
+            "action_result": action_result,
+        })
+
+    total_pages = math.ceil(total / page_size) if page_size > 0 else 0
+
+    return {
+        "history": history,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "summary": summary,
+    }
+
+
 @app.get("/api/anomalies")
 async def get_anomalies():
     """Return anomaly alerts derived from the latest pipeline run."""
     pipeline = _get_pipeline()
     behavior = pipeline["user_behavior"]
-    churn_agg = _aggregate_churn_by_cluster(pipeline)
+    thresholds = _get_thresholds()
+    churn_agg = _aggregate_churn_by_cluster(pipeline, thresholds)
 
     anomalies = []
     profiles = behavior["cluster_profiles"]
@@ -1186,3 +1531,328 @@ async def get_anomalies():
             })
 
     return anomalies
+
+
+# ---------------------------------------------------------------------------
+# Real-time stream & simulation endpoints (/ws/live, /api/stream, /api/simulation)
+# ---------------------------------------------------------------------------
+
+def _build_realtime_snapshot() -> dict[str, Any]:
+    """Build a RealtimeSnapshot payload from cached pipeline output and current state."""
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+    display_clock = datetime.now().strftime("%H:%M:%S")
+
+    try:
+        pipeline = _get_pipeline()
+    except FileNotFoundError:
+        pipeline = None
+
+    thresholds = _get_thresholds()
+    loaded_at = _cache.get("loaded_at")
+
+    if pipeline:
+        meta = pipeline.get("pipeline_metadata", {})
+        agent_times = meta.get("agent_times_seconds", {})
+        n_records = meta.get("n_records", 0)
+        behavior = pipeline.get("user_behavior", {})
+        churn = pipeline.get("churn_prediction", {})
+        feat = pipeline.get("feature_analysis", {})
+        recs = pipeline.get("strategy", {}).get("recommendations", [])
+
+        profiles = behavior.get("cluster_profiles", [])
+        predictions = churn.get("predictions", [])
+        n_accounts = len(predictions) or n_records
+
+        cust_cluster = {c["customer_id"]: c["cluster_id"] for c in behavior.get("customer_clusters", [])}
+        profile_map = {p["cluster_id"]: p for p in profiles}
+
+        medium_t = thresholds.get("medium", 30) / 100
+        high_t = thresholds.get("high", 60) / 100
+
+        total_mrr = 0.0
+        mrr_at_risk = 0.0
+        n_at_risk = 0
+        n_high = 0
+        n_medium = 0
+        churn_90_prob_sum = 0.0
+
+        for p in predictions:
+            cid = p["customer_id"]
+            cluster = cust_cluster.get(cid)
+            centroid = profile_map[cluster].get("centroid_features", {}) if cluster is not None and cluster in profile_map else {}
+            cust_mrr = _customer_mrr(cid, centroid)
+            total_mrr += cust_mrr
+
+            score = p.get("risk_score", 0)
+            if score >= medium_t:
+                n_at_risk += 1
+                mrr_at_risk += score * cust_mrr
+            if score >= high_t:
+                n_high += 1
+            elif score >= medium_t:
+                n_medium += 1
+
+            s6m = max(p.get("survival_probability_6m", 1.0), 0.001)
+            lam = -math.log(s6m) / 180.0
+            churn_90_prob_sum += 1.0 - math.exp(-lam * 90.0)
+
+        total_mrr = round(total_mrr, 0)
+        mrr_at_risk = round(mrr_at_risk, 0)
+        mrr_at_risk_share = round((mrr_at_risk / total_mrr) * 100, 1) if total_mrr > 0 else 0.0
+        n_low = max(0, n_accounts - n_high - n_medium)
+
+        churn_rate = round((churn_90_prob_sum / n_accounts) * 100, 1) if n_accounts else 0.0
+        retention_rate = round(100.0 - churn_rate, 1)
+
+        sig_effects = sum(1 for e in feat.get("effects", []) if e.get("is_significant"))
+
+        agents = [
+            {
+                "name": "User Behavior Agent",
+                "status": "completed",
+                "last_run": loaded_at,
+                "duration_s": agent_times.get("user_behavior", 0),
+                "processed": n_records,
+                "detail": f"{len(profiles)} behavioral clusters identified",
+            },
+            {
+                "name": "Churn Prediction Agent",
+                "status": "completed",
+                "last_run": loaded_at,
+                "duration_s": agent_times.get("churn_prediction", 0),
+                "processed": n_accounts,
+                "detail": f"{n_at_risk} at-risk accounts scored",
+            },
+            {
+                "name": "Feature Analysis Agent",
+                "status": "completed",
+                "last_run": loaded_at,
+                "duration_s": agent_times.get("feature_analysis", 0),
+                "processed": feat.get("n_samples", n_records),
+                "detail": f"{sig_effects} significant causal retention drivers",
+            },
+            {
+                "name": "Strategy Agent",
+                "status": "completed",
+                "last_run": loaded_at,
+                "duration_s": agent_times.get("strategy", 0),
+                "processed": len(recs),
+                "detail": f"{len(recs)} recommendations generated",
+            },
+            {
+                "name": "Action Agent",
+                "status": "completed",
+                "last_run": _sim_state.get("last_action_event") or loaded_at,
+                "duration_s": 0.0,
+                "processed": len(_cache.get("action_log", [])),
+                "detail": f"{len(_cache.get('action_log', []))} actions in execution log",
+            },
+        ]
+
+        business_kpis = {
+            "total_customers": n_accounts,
+            "active_customers": n_accounts,
+            "active_users": n_accounts,
+            "new_signups": 0,
+            "mrr": total_mrr,
+            "arr": round(total_mrr * 12, 0),
+            "total_revenue": total_mrr,
+            "churn_rate": churn_rate,
+            "retention_rate": retention_rate,
+            "at_risk_customers": n_at_risk,
+            "mrr_at_risk": mrr_at_risk,
+            "mrr_at_risk_share": mrr_at_risk_share,
+            "new_subscriptions": 0,
+            "cancelled_subscriptions": 0,
+            "payment_success_rate": 100.0,
+            "payment_failure_count": 0,
+            "risk_distribution": [
+                {"level": "High", "accounts": n_high, "range": f"{int(thresholds.get('high', 60))}%+"},
+                {"level": "Medium", "accounts": n_medium, "range": f"{int(thresholds.get('medium', 30))}-{int(thresholds.get('high', 60) - 1)}%"},
+                {"level": "Low", "accounts": n_low, "range": f"<{int(thresholds.get('medium', 30))}%"},
+            ],
+            "subscription_distribution": [
+                {"plan": p.get("label", f"Cluster {p.get('cluster_id')}"), "accounts": p.get("size", 0)}
+                for p in profiles
+            ],
+        }
+    else:
+        agents = []
+        business_kpis = None
+
+    feed = [
+        {
+            "id": a.get("id", f"feed-{idx}"),
+            "timestamp": a.get("decided_at") or a.get("time") or now_iso,
+            "kind": "agent_execution",
+            "event_type": a.get("type", "action"),
+            "badge": a.get("status", "Executed"),
+            "title": a.get("recommendation", "Action executed"),
+            "detail": a.get("result") or a.get("segment_label") or "",
+            "customer_id": None,
+            "tone": "bad" if a.get("status") == "Failed" else "agent",
+            "amount": None,
+        }
+        for idx, a in enumerate(_cache.get("action_log", [])[:20])
+    ]
+
+    return {
+        "type": "snapshot",
+        "boot_id": _SERVER_BOOT_ID,
+        "server_time": now_iso,
+        "display_clock": display_clock,
+        "simulation": {
+            "scenario": _sim_state["scenario"],
+            "interval_seconds": _sim_state["interval_seconds"],
+            "intensity": _sim_state["intensity"],
+            "target_segment": _sim_state["target_segment"],
+            "speed_preset": _sim_state["speed_preset"],
+            "presentation_mode": _sim_state["presentation_mode"],
+            "is_running": _sim_state["is_running"],
+            "watermark_timestamp": _sim_state["watermark_timestamp"],
+        },
+        "kpis": {
+            "business": business_kpis,
+            "product": {
+                "total_feature_usage": 0,
+                "feature_adoption_rates": {},
+                "most_used_features": [],
+                "least_used_features": [],
+                "feature_engagement": 0,
+                "product_session_count": 0,
+            },
+            "experiment": {
+                "treatment_count": 0,
+                "treatment_retained": 0,
+                "treatment_retention_rate": 0,
+                "control_count": 0,
+                "control_retained": 0,
+                "control_retention_rate": 0,
+                "measured_lift_pts": 0,
+            },
+            "total_events_emitted": _sim_state["event_count"],
+        },
+        "agents": agents,
+        "feed": feed,
+        "trends": _sim_state["trends"],
+        "causal_evidence_pending": 0,
+        "causal_evidence_threshold": 12,
+    }
+
+
+@app.get("/api/snapshot")
+async def get_snapshot():
+    """HTTP snapshot endpoint for serverless hosts without WebSocket support."""
+    return _build_realtime_snapshot()
+
+
+@app.websocket("/ws/live")
+async def websocket_live(websocket: WebSocket):
+    """Stream real-time pipeline & KPI snapshots over WebSocket."""
+    await websocket.accept()
+    try:
+        while True:
+            await websocket.send_json(_build_realtime_snapshot())
+            interval = max(1, min(10, int(_sim_state.get("interval_seconds", 2))))
+            try:
+                # Listen briefly for client pings/messages so disconnects are caught quickly
+                await asyncio.wait_for(websocket.receive_text(), timeout=float(interval))
+            except asyncio.TimeoutError:
+                pass
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+
+
+@app.get("/api/stream")
+async def stream_sse(request: Request):
+    """Server-Sent Events fallback stream for clients unable to use WebSockets."""
+    async def event_generator():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                payload = json.dumps(_build_realtime_snapshot())
+                yield f"data: {payload}\n\n"
+                interval = max(1, min(10, int(_sim_state.get("interval_seconds", 2))))
+                for _ in range(interval * 5):
+                    if await request.is_disconnected():
+                        return
+                    await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            return
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/simulation")
+async def get_simulation_status():
+    """Return current simulation control status."""
+    return {
+        "scenario": _sim_state["scenario"],
+        "interval_seconds": _sim_state["interval_seconds"],
+        "intensity": _sim_state["intensity"],
+        "target_segment": _sim_state["target_segment"],
+        "speed_preset": _sim_state["speed_preset"],
+        "presentation_mode": _sim_state["presentation_mode"],
+        "is_running": _sim_state["is_running"],
+        "watermark_timestamp": _sim_state["watermark_timestamp"],
+        "event_count": _sim_state["event_count"],
+        "last_event_time": _sim_state["last_event_time"],
+    }
+
+
+@app.post("/api/simulation/control")
+async def control_simulation(updates: dict[str, Any]):
+    """Update simulation control settings."""
+    speed_to_interval = {"slow": 5, "normal": 2, "fast": 1, "presentation": 1}
+    for key in (
+        "scenario",
+        "interval_seconds",
+        "intensity",
+        "target_segment",
+        "speed_preset",
+        "presentation_mode",
+        "is_running",
+    ):
+        if key in updates:
+            _sim_state[key] = updates[key]
+    if "speed_preset" in updates and "interval_seconds" not in updates:
+        _sim_state["interval_seconds"] = speed_to_interval.get(str(updates["speed_preset"]), 2)
+    return await get_simulation_status()
+
+
+@app.post("/api/simulation/simulate-next-day")
+async def simulate_next_day():
+    """Advance simulation watermark by one day."""
+    _sim_state["watermark_timestamp"] = datetime.now(timezone.utc).isoformat()
+    return await get_simulation_status()
+
+
+@app.post("/api/simulation/reset")
+async def reset_simulation():
+    """Reset simulation state to baseline."""
+    _sim_state.update({
+        "scenario": "normal",
+        "interval_seconds": 2,
+        "intensity": 1.0,
+        "target_segment": "all",
+        "speed_preset": "normal",
+        "presentation_mode": False,
+        "is_running": True,
+        "watermark_timestamp": None,
+        "event_count": 0,
+        "last_event_time": None,
+        "trends": [],
+    })
+    return await get_simulation_status()

@@ -335,10 +335,11 @@ python -m venv venv
 venv\Scripts\activate              # Windows
 # source venv/bin/activate         # macOS/Linux
 
-# 2. Install Python dependencies
+# 2. Install runtime API/dashboard Python dependencies
 pip install -r requirements.txt
 
-# 3. Run the ML pipeline (generates data/pipeline_output.json)
+# 3. (Optional) To re-run the ML pipeline locally instead of using precomputed data/pipeline_output.json:
+pip install -r requirements-ml.txt
 python pipeline.py
 
 # 4. Start the FastAPI backend
@@ -368,6 +369,16 @@ python pipeline.py --adapter telco_churn --data-dir data/raw/
 ```bash
 streamlit run testing_ui/app.py
 ```
+
+### Option 5: Deploy to Vercel
+
+The repository includes [vercel.json](vercel.json) and [.vercelignore](.vercelignore) configured for single-project full-stack deployment:
+
+1. Import the GitHub repository in the Vercel dashboard (keep the Root Directory as `.`).
+2. Vercel builds the Vite frontend from `Frontend/` into `Frontend/dist`.
+3. Requests to `/api/*` rewrite to the FastAPI entrypoint in `api/server.py` (with lightweight runtime dependencies from `requirements.txt` and writable SQLite/audit state stored in `/tmp`).
+4. Live dashboard updates automatically fall back from WebSockets to HTTP polling (`GET /api/snapshot`) on serverless hosts.
+5. *(Optional)* Set `OPENAI_API_KEY` in Vercel Project Environment Variables if running LLM-backed features in production.
 
 ---
 
@@ -424,7 +435,9 @@ streamlit run testing_ui/app.py
 ├── start_dev.py                 # Development server launcher (Python)
 ├── run_dev.bat                  # One-click dev server (Windows)
 ├── run.bat                      # Production run script
-├── requirements.txt             # Python dependencies
+├── requirements.txt             # Runtime API dependencies (used by Vercel & dev server)
+├── requirements-ml.txt          # Full ML pipeline & Streamlit dependencies
+├── vercel.json                  # Vercel frontend + FastAPI rewrite configuration
 └── README.md                    # This file
 ```
 

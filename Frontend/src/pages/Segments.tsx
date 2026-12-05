@@ -74,12 +74,12 @@ export default function Segments() {
         atRisk: s.at_risk,
         mrrAtRisk: s.mrr_at_risk,
         riskTrend: s.risk_trend,
-        riskSeries: s.risk_series ?? [s.avg_risk - 1.2, s.avg_risk - 0.5, s.avg_risk],
+        riskSeries: s.risk_series ?? [s.avg_risk, s.avg_risk],
         flags: s.flags,
         summary: s.summary,
         position: s.position,
         profile: s.profile,
-        engagement: s.engagement ?? [4.8, 4.9, 5.0, 5.1],
+        engagement: s.engagement ?? [],
       }))
     }
     return mockSegments
@@ -435,7 +435,15 @@ export default function Segments() {
           </p>
         </div>
         <div className="mt-5">
-          {loading ? <Skeleton className="h-[280px] rounded-xl" /> : <EngagementTrend data={allSegments as any} />}
+          {loading ? (
+            <Skeleton className="h-[280px] rounded-xl" />
+          ) : allSegments.some((s) => s.engagement.length > 0) ? (
+            <EngagementTrend data={allSegments as any} />
+          ) : (
+            <div className="rounded-xl border border-white/10 bg-[#121633] p-8 text-center text-xs text-[#8f9bc3]">
+              Multi-week session velocity is not present in this point-in-time dataset snapshot. Segment profiles above reflect real cross-sectional cluster metrics.
+            </div>
+          )}
         </div>
       </div>
     </div>

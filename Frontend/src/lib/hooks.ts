@@ -91,7 +91,10 @@ export function useCustomers(params?: Parameters<typeof api.customers>[0]) {
 
 /** Single customer detail including survival curve & recommendations. */
 export function useCustomerDetail(id: string) {
-  return useFetch<CustomerDetail>(() => api.customer(id), [id])
+  return useFetch<CustomerDetail | null>(
+    () => (id ? api.customer(id) : Promise.resolve(null)),
+    [id],
+  )
 }
 
 /** Feature causal-impact analysis results. */

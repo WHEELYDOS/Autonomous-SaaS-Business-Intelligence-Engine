@@ -16,9 +16,12 @@ import {
   segmentById,
   type TimelineEvent,
 } from '@/data/mock'
+import { DEMO_CUSTOMERS_BY_DAY } from '@/data/demoFullData'
+import { FALLBACK_AT_RISK_CUSTOMERS } from '@/pages/AtRisk'
 import { fmtMoney } from '@/lib/format'
 import { useCustomerDetail } from '@/lib/hooks'
 import { useApp } from '@/state/AppState'
+import { useDemoState } from '@/state/DemoState'
 import { AccountSurvival } from '@/components/charts'
 import {
   EmptyState,
@@ -45,10 +48,16 @@ const kindLabel: Record<TimelineEvent['kind'], string> = {
 export default function CustomerDetail() {
   const { id } = useParams()
   const { state } = useApp()
-  const { data: liveDetail, loading } = useCustomerDetail(id ?? '')
+  const { currentDay } = useDemoState()
   const mockAcc = id ? accountById[id] : undefined
+  const demoCust = id
+    ? (DEMO_CUSTOMERS_BY_DAY[currentDay] ?? Object.values(DEMO_CUSTOMERS_BY_DAY).flat()).find((c) => c.id === id)
+    : undefined
+  const fallbackCust = id ? FALLBACK_AT_RISK_CUSTOMERS.find((c) => c.id === id) : undefined
+  const isLocalCustomer = Boolean(mockAcc || demoCust || fallbackCust)
+  const { data: liveDetail, loading } = useCustomerDetail(isLocalCustomer ? '' : (id ?? ''))
 
-  if (loading && !mockAcc) {
+  if (!isLocalCustomer && loading) {
     return (
       <div className="col-span-12 space-y-6">
         <Skeleton className="h-24 rounded-2xl" />
@@ -57,7 +66,7 @@ export default function CustomerDetail() {
     )
   }
 
-  if (!liveDetail && !mockAcc) {
+  if (!liveDetail && !isLocalCustomer) {
     return (
       <div className="col-span-12 rounded-2xl border border-white/[0.08] bg-[#161c3d] p-8 text-center">
         <EmptyState
@@ -65,8 +74,8 @@ export default function CustomerDetail() {
           title={`Account ${id ?? ''} not found`}
           body="This customer may not exist in the active cohort."
           action={
-            <Link to="/churn-risk" className="text-xs font-semibold text-blue-400 hover:underline">
-              &larr; Back to Churn Risk Roster
+            <Link to="/at-risk" className="text-xs font-semibold text-blue-400 hover:underline">
+              &larr; Back to At-Risk Customers
             </Link>
           }
         />
@@ -74,33 +83,55 @@ export default function CustomerDetail() {
     )
   }
 
-  const cid = liveDetail?.customer_id ?? mockAcc!.id
-  const cname = liveDetail?.name ?? mockAcc!.name
-  const segLabel = liveDetail?.segment_label ?? segmentById[mockAcc!.segment].name
-  const plan = liveDetail?.plan ?? mockAcc!.plan
-  const tenureMonths = liveDetail?.tenure_months ?? mockAcc!.tenureMonths
-  const mrr = liveDetail?.mrr ?? mockAcc!.mrr
-  const riskPct = liveDetail ? Math.round(liveDetail.risk_score * 100) : mockAcc!.risk
-  const days = liveDetail?.days ?? mockAcc!.days
-  const daysLo = liveDetail?.days_lo ?? mockAcc!.daysLo
-  const daysHi = liveDetail?.days_hi ?? mockAcc!.daysHi
-  const reason = liveDetail?.reason ?? mockAcc!.reason
-  const drivers = liveDetail?.drivers?.length ? liveDetail.drivers : mockAcc?.drivers ?? []
+  const localSummary = demoCust ?? fallbackCust
+  const cid = liveDetail?.customer_id ?? mockAcc?.id ?? localSummary!.id
+  const cname = liveDetail?.name ?? mockAcc?.name ?? localSummary!.name
+  const segLabel = liveDetail?.segment_label ?? (mockAcc ? segmentById[mockAcc.segment].name : localSummary!.segment)
+  const plan = liveDetail?.plan ?? mockAcc?.plan ?? 'Standard'
+  const tenureMonths = liveDetail?.tenure_months ?? mockAcc?.tenureMonths ?? localSummary!.tenure
+  const mrr = liveDetail?.mrr ?? mockAcc?.mrr ?? localSummary!.mrr
+  const riskPct = liveDetail
+    ? (liveDetail.risk_score <= 1 ? Math.round(liveDetail.risk_score * 100) : Math.round(liveDetail.risk_score))
+    : (mockAcc?.risk ?? localSummary!.riskScore)
+  const days = liveDetail?.days ?? mockAcc?.days ?? localSummary?.daysUntilChurn ?? 30
+  const daysLo = liveDetail?.days_lo ?? mockAcc?.daysLo ?? Math.max(5, Math.round(days * 0.6))
+  const daysHi = liveDetail?.days_hi ?? mockAcc?.daysHi ?? Math.round(days * 1.5)
+  const reason = liveDetail?.reason ?? mockAcc?.reason ?? localSummary!.primaryReason
+  const drivers = liveDetail?.drivers?.length
+    ? liveDetail.drivers
+    : (mockAcc?.drivers ?? [localSummary!.primaryReason, `Recommended action: ${localSummary!.recommendation}`])
   const level = levelFor(riskPct)
 
-  const timeline: TimelineEvent[] = (liveDetail?.timeline as any) ?? mockAcc?.timeline ?? []
+  const timeline: TimelineEvent[] = (liveDetail?.timeline as any) ?? mockAcc?.timeline ?? [
+    { date: localSummary?.lastContact ?? 'Recent', kind: 'usage', text: localSummary?.primaryReason ?? 'Risk alert triggered', tone: 'bad' },
+  ]
   const survivalData = liveDetail?.survival_curve?.length
     ? liveDetail.survival_curve.map((pt) => ({ ...pt, segment: pt.account }))
     : mockAcc
     ? accountSurvival(mockAcc)
-    : Array.from({ length: 13 }, (_, i) => ({ day: i * 10, account: Math.max(20, 100 - i * 4), segment: Math.max(40, 100 - i * 2.5) }))
+    : Array.from({ length: 13 }, (_, i) => {
+        const day = i * 10
+        const lam = Math.log(2) / Math.max(1, days)
+        return {
+          day,
+          account: Math.round(Math.exp(-lam * day) * 1000) / 10,
+          segment: Math.max(40, 100 - i * 2.5),
+        }
+      })
 
-  const recs = liveDetail?.recommendations ?? (mockAcc?.recs ?? []).map((rid) => ({
-    recommendation_id: rid,
-    action_type: recommendationById[rid]?.type ?? 'Targeted email',
-    justification: recommendationById[rid]?.title ?? rid,
-    status: state.recs[rid]?.status ?? 'pending',
-  }))
+  const recs = liveDetail?.recommendations ?? (mockAcc
+    ? mockAcc.recs.map((rid) => ({
+        recommendation_id: rid,
+        action_type: recommendationById[rid]?.type ?? 'Targeted email',
+        justification: recommendationById[rid]?.title ?? rid,
+        status: state.recs[rid]?.status ?? 'pending',
+      }))
+    : [{
+        recommendation_id: `REC-${cid}`,
+        action_type: 'Retention Action',
+        justification: localSummary!.recommendation,
+        status: 'pending',
+      }])
 
   return (
     <div className="col-span-12 space-y-6">

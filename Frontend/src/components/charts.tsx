@@ -146,11 +146,12 @@ export function BubbleClusterMap({ data, selected, onSelect }: { data: Segment[]
   const W = 680
   const H = 340
   const pad = { l: 48, r: 24, t: 20, b: 44 }
-  const maxAcc = Math.max(...data.map((d) => d.accounts))
+  const maxAcc = Math.max(1, ...data.map((d) => d.accounts))
   const x = (v: number) => pad.l + (v / 100) * (W - pad.l - pad.r)
   const y = (v: number) => H - pad.b - (v / 100) * (H - pad.t - pad.b)
   const r = (n: number) => 18 + Math.sqrt(n / maxAcc) * 42
   const active = hover ?? selected
+  const hoverSeg = hover ? (data.find((d) => d.id === hover) ?? segmentById[hover]) : undefined
   return (
     <div className="relative">
       <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full" role="group" aria-label="Segments plotted by product depth and engagement frequency. Bubble size is number of accounts.">
@@ -205,19 +206,19 @@ export function BubbleClusterMap({ data, selected, onSelect }: { data: Segment[]
           )
         })}
       </svg>
-      {hover && (
+      {hoverSeg && (
         <div className="pointer-events-none absolute top-3 right-3 w-56 rounded-md border border-line bg-raised p-3 text-xs shadow-[var(--shadow)]">
           <p className="flex items-center gap-2 text-sm font-semibold text-fg">
-            <span className="size-2 rounded-full" style={{ background: segmentById[hover].color }} />
-            {segmentById[hover].name}
+            <span className="size-2 rounded-full" style={{ background: hoverSeg.color }} />
+            {hoverSeg.name}
           </p>
           <dl className="num mt-2 grid grid-cols-2 gap-y-1 text-fg-2">
             <dt>Accounts</dt>
-            <dd className="text-right text-fg">{fmtInt(segmentById[hover].accounts)}</dd>
+            <dd className="text-right text-fg">{fmtInt(hoverSeg.accounts)}</dd>
             <dt>At risk</dt>
-            <dd className="text-right text-fg">{fmtInt(segmentById[hover].atRisk)}</dd>
+            <dd className="text-right text-fg">{fmtInt(hoverSeg.atRisk)}</dd>
             <dt>Avg. churn probability</dt>
-            <dd className="text-right text-fg">{segmentById[hover].avgRisk}%</dd>
+            <dd className="text-right text-fg">{hoverSeg.avgRisk}%</dd>
           </dl>
         </div>
       )}
@@ -276,9 +277,10 @@ export function DivergingBars({ data, color }: { data: { metric: string; delta: 
 /* Engagement trend --------------------------------------------------- */
 
 export function EngagementTrend({ data }: { data: Segment[] }) {
-  const rows = Array.from({ length: 12 }, (_, i) => {
+  const maxLen = Math.max(1, ...data.map((s) => s.engagement.length))
+  const rows = Array.from({ length: maxLen }, (_, i) => {
     const row: Record<string, number | string> = { week: `W${i + 1}` }
-    for (const s of data) row[s.id] = s.engagement[i]
+    for (const s of data) row[s.id] = s.engagement[i] ?? s.engagement[s.engagement.length - 1] ?? 0
     return row
   })
   return (
@@ -288,7 +290,7 @@ export function EngagementTrend({ data }: { data: Segment[] }) {
           <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="2 4" />
           <XAxis dataKey="week" tick={axisTick} tickLine={false} axisLine={{ stroke: 'var(--border)' }} />
           <YAxis tick={axisTick} tickLine={false} axisLine={false} domain={[0, 13]} width={40} />
-          <Tooltip {...tooltipProps} formatter={(v, n) => [`${v} sessions/wk`, segmentById[n as SegmentId]?.name ?? n]} />
+          <Tooltip {...tooltipProps} formatter={(v, n) => [`${v} sessions/wk`, data.find((d) => d.id === n)?.name ?? segmentById[n as SegmentId]?.name ?? n]} />
           <ReferenceLine
             x="W8"
             stroke="var(--risk-high)"
@@ -306,9 +308,9 @@ export function EngagementTrend({ data }: { data: Segment[] }) {
               activeDot={{ r: 4 }}
               isAnimationActive={false}
               label={(p: { x?: number | string; y?: number | string; index?: number }) =>
-                p.index === 11 ? (
+                p.index === maxLen - 1 ? (
                   <text key={s.id} x={Number(p.x) + 8} y={Number(p.y) + 4} fontSize={12} fill={s.color} fontWeight={s.id === 'smb' ? 600 : 500}>
-                    {s.name} · {s.engagement[11]}
+                    {s.name} · {s.engagement[s.engagement.length - 1] ?? 0}
                   </text>
                 ) : (
                   <g key={`${s.id}-${p.index}`} />
@@ -326,8 +328,27 @@ export function EngagementTrend({ data }: { data: Segment[] }) {
 /* Survival curve ----------------------------------------------------- */
 
 export function SurvivalCurve({ data }: { data: Record<string, number>[] }) {
-  const [shown, setShown] = useState<SegmentId[]>(['smb', 'starters'])
-  const toggle = (id: SegmentId) => setShown((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]))
+  const segmentKeys = data.length > 0
+    ? Object.keys(data[0]).filter((k) => k !== 'day' && k !== 'overall')
+    : segments.map((s) => s.id)
+  const isMockKeys = segmentKeys.every((k) => k in segmentById)
+  const palette = ['#8B7FD6', '#4FB3BF', '#C77DB0', '#B8A06A', '#7F9CB5']
+  const segmentDefs = segmentKeys.map((key, idx) => ({
+    key,
+    label: isMockKeys ? segmentById[key as SegmentId].name : key,
+    color: isMockKeys ? segmentById[key as SegmentId].color : palette[idx % palette.length],
+  }))
+
+  const [shown, setShown] = useState<string[]>(() => segmentKeys.slice(0, 2))
+  const toggle = (key: string) => setShown((s) => (s.includes(key) ? s.filter((x) => x !== key) : [...s, key]))
+
+  const day90Row = data.find((r) => r.day === 90)
+  const day90Overall = day90Row?.overall ?? 93.2
+  const day90Churn = Math.max(0, Number((100 - day90Overall).toFixed(1)))
+
+  const allVals = data.flatMap((r) => ['overall', ...shown].map((k) => r[k]).filter((v): v is number => typeof v === 'number'))
+  const yMin = allVals.length ? Math.max(0, Math.floor((Math.min(...allVals) - 3) / 5) * 5) : 75
+
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-2" role="group" aria-label="Compare segments">
@@ -335,18 +356,18 @@ export function SurvivalCurve({ data }: { data: Record<string, number>[] }) {
           <span className="h-0.5 w-4 rounded bg-fg" aria-hidden />
           All accounts
         </span>
-        {segments.map((s) => {
-          const on = shown.includes(s.id)
+        {segmentDefs.map((s) => {
+          const on = shown.includes(s.key)
           return (
             <button
-              key={s.id}
+              key={s.key}
               type="button"
               aria-pressed={on}
-              onClick={() => toggle(s.id)}
+              onClick={() => toggle(s.key)}
               className={cx('inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium', on ? 'border-line-strong bg-raised text-fg' : 'border-line text-fg-2 hover:text-fg')}
             >
               <span className="h-0.5 w-4 rounded" style={{ background: on ? s.color : 'var(--border-strong)' }} aria-hidden />
-              {s.name}
+              {s.label}
             </button>
           )
         })}
@@ -356,24 +377,31 @@ export function SurvivalCurve({ data }: { data: Record<string, number>[] }) {
           <LineChart data={data} margin={{ top: 16, right: 24, bottom: 4, left: -8 }}>
             <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="2 4" />
             <XAxis dataKey="day" type="number" domain={[0, 180]} ticks={[0, 30, 60, 90, 120, 150, 180]} tick={axisTick} tickLine={false} axisLine={{ stroke: 'var(--border)' }} tickFormatter={(v) => `${v}d`} />
-            <YAxis domain={[80, 100]} tick={axisTick} tickLine={false} axisLine={false} tickFormatter={(v) => `${v}%`} width={48} />
-            <Tooltip {...tooltipProps} labelFormatter={(d) => `Day ${d}`} formatter={(v, n) => [`${v}% still subscribed`, n === 'overall' ? 'All accounts' : segmentById[n as SegmentId]?.name]} />
+            <YAxis domain={[yMin, 100]} tick={axisTick} tickLine={false} axisLine={false} tickFormatter={(v) => `${v}%`} width={48} />
+            <Tooltip
+              {...tooltipProps}
+              labelFormatter={(d) => `Day ${d}`}
+              formatter={(v, n) => [
+                `${v}% still subscribed`,
+                n === 'overall' ? 'All accounts' : (segmentDefs.find((s) => s.key === n)?.label ?? String(n)),
+              ]}
+            />
             {[30, 60, 90].map((d) => (
               <ReferenceLine key={d} x={d} stroke="var(--border-strong)" strokeDasharray="3 3" label={{ value: `${d} days`, position: 'top', fill: 'var(--text-2)', fontSize: 11 }} />
             ))}
-            {segments
-              .filter((s) => shown.includes(s.id))
+            {segmentDefs
+              .filter((s) => shown.includes(s.key))
               .map((s) => (
-                <Line key={s.id} type="stepAfter" dataKey={s.id} stroke={s.color} strokeWidth={1.75} dot={false} isAnimationActive={false} />
+                <Line key={s.key} type="stepAfter" dataKey={s.key} stroke={s.color} strokeWidth={1.75} dot={false} isAnimationActive={false} />
               ))}
             <Line type="stepAfter" dataKey="overall" stroke="var(--text)" strokeWidth={2.5} dot={false} isAnimationActive={false} />
           </LineChart>
         </ResponsiveContainer>
       </div>
       <p className="mt-2 text-xs text-fg-2">
-        At 90 days, <span className="num font-semibold text-fg">93.6%</span> of all accounts are still subscribed (6.4% churn). Low-Engagement Starters and SMB Self-Serve drop fastest.
+        At 90 days, <span className="num font-semibold text-fg">{day90Overall.toFixed(1)}%</span> of all accounts are projected to remain subscribed ({day90Churn.toFixed(1)}% churn).
       </p>
-      <SrTable caption="Share of accounts still subscribed by day" head={['Day', 'All', ...segments.map((s) => s.name)]} rows={data.map((r) => [r.day, r.overall, ...segments.map((s) => r[s.id])])} />
+      <SrTable caption="Share of accounts still subscribed by day" head={['Day', 'All', ...segmentDefs.map((s) => s.label)]} rows={data.map((r) => [r.day, r.overall, ...segmentDefs.map((s) => r[s.key] ?? '')])} />
     </div>
   )
 }
@@ -416,10 +444,14 @@ export function Donut({ data, center }: { data: { label: string; value: number; 
 /* Forest plot -------------------------------------------------------- */
 
 export function ForestPlot({ data, selected, onSelect }: { data: Feature[]; selected: string; onSelect: (id: string) => void }) {
-  const min = -3
-  const max = 11
-  const pos = (v: number) => ((v - min) / (max - min)) * 100
-  const ticks = [-2, 0, 2, 4, 6, 8, 10]
+  const minVal = Math.min(-3, ...data.map((d) => Math.floor(d.lo / 5) * 5))
+  const maxVal = Math.max(11, ...data.map((d) => Math.ceil(d.hi / 5) * 5))
+  const min = minVal
+  const max = maxVal
+  const pos = (v: number) => Math.max(0, Math.min(100, ((v - min) / (max - min)) * 100))
+  const step = max - min > 25 ? 5 : 2
+  const ticks: number[] = []
+  for (let t = Math.ceil(min / step) * step; t <= max; t += step) ticks.push(t)
   return (
     <div>
       <div className="grid grid-cols-[200px_1fr_150px] gap-3 px-2 pb-2 text-xs text-fg-2">
@@ -491,34 +523,34 @@ export function ForestPlot({ data, selected, onSelect }: { data: Feature[]; sele
 /* Naive vs causal ---------------------------------------------------- */
 
 export function NaiveVsCausalBars({ data = allFeatures }: { data?: Feature[] }) {
-  const max = 12
+  const maxAbs = Math.max(12, ...data.flatMap((f) => [Math.abs(f.naive), Math.abs(f.lift)]))
   return (
     <div>
       <div className="mb-4 flex items-center gap-5 text-xs text-fg-2">
         <span className="flex items-center gap-2">
           <span className="h-2.5 w-5 rounded-sm bg-line-strong" aria-hidden />
-          Simple comparison (users vs non-users)
+          Naive comparison (users vs non-users)
         </span>
         <span className="flex items-center gap-2">
           <span className="h-2.5 w-5 rounded-sm bg-accent" aria-hidden />
-          Real effect (after adjusting for who uses it)
+          Causal effect (DoubleML adjusted)
         </span>
       </div>
-      <div className="grid grid-cols-7 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
         {data.map((f) => (
           <div key={f.id} className="flex flex-col">
-            <div className="flex h-[180px] items-end justify-center gap-2 border-b border-line">
+            <div className="flex h-[170px] items-end justify-center gap-2 border-b border-line">
               {[
-                { v: f.naive, bg: 'var(--border-strong)', label: 'Simple' },
-                { v: f.lift, bg: f.significant ? 'var(--accent)' : 'var(--text-2)', label: 'Real' },
+                { v: f.naive, bg: 'var(--border-strong)', label: 'Naive' },
+                { v: f.lift, bg: f.significant ? (f.lift >= 0 ? 'var(--accent)' : 'var(--risk-high)') : 'var(--text-2)', label: 'Causal' },
               ].map((b) => (
                 <div key={b.label} className="flex w-7 flex-col items-center justify-end" style={{ height: '100%' }}>
-                  <span className="num mb-1 text-xs font-semibold text-fg">+{b.v}</span>
-                  <span className="w-full rounded-t-sm" style={{ height: `${(Math.max(b.v, 0.2) / max) * 150}px`, background: b.bg }} aria-hidden />
+                  <span className="num mb-1 text-[11px] font-semibold text-fg">{b.v > 0 ? `+${b.v}` : b.v}</span>
+                  <span className="w-full rounded-t-sm" style={{ height: `${Math.max(4, (Math.abs(b.v) / maxAbs) * 135)}px`, background: b.bg }} aria-hidden />
                 </div>
               ))}
             </div>
-            <p className={cx('mt-2 text-center text-xs leading-4', f.id === 'saved-dashboards' ? 'font-semibold text-fg' : 'text-fg-2')}>{f.name}</p>
+            <p className="mt-2 text-center text-xs leading-4 text-fg-2">{f.name}</p>
           </div>
         ))}
       </div>

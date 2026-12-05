@@ -856,8 +856,8 @@ export type ActionLogRow = {
   time: string
   recommendation: string
   recId?: string
-  type: ActionType
-  segment: SegmentId
+  type: ActionType | string
+  segment: SegmentId | number | string | null
   approvedBy: string
   status: LogStatus
   accounts: number

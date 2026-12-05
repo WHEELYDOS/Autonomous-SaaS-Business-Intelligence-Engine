@@ -6,7 +6,7 @@
  * the UI still runs.
  */
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000'
+const API_BASE = (import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/$/, '')
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true'
 
 // ---------------------------------------------------------------------------
@@ -137,6 +137,8 @@ export interface Recommendation {
   action_parameters: Record<string, unknown>
   segment_label: string
   segment_id: number | null
+  accounts?: number
+  expected_saved?: number
   justification: string
   confidence_score: number
   confidence: Confidence
@@ -235,9 +237,41 @@ export interface Anomaly {
 
 export interface StatusResponse {
   status: string
+  boot_id?: string
   loaded_at: string | null
   pipeline_metadata: Record<string, unknown>
   mode: string
+}
+
+export interface ApprovalHistoryRow {
+  approval_id: string
+  recommendation_id: string
+  decision: string
+  decided_by: string
+  decided_at: string
+  reject_reason: string | null
+  approval_method: string
+  ai_justification: string
+  segment_label: string
+  segment_id: number | null
+  estimated_impact: number
+  action_status: string | null
+  action_result: Record<string, unknown> | null
+}
+
+export interface ApprovalHistoryResponse {
+  history: ApprovalHistoryRow[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
+  summary?: {
+    total: number
+    approved: number
+    rejected: number
+    auto: number
+    manual: number
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -379,6 +413,26 @@ export const api = {
 
   // Anomalies
   anomalies: () => apiFetch<Anomaly[]>('/api/anomalies'),
+
+  // Approvals
+  approvals: (params?: {
+    page?: number
+    page_size?: number
+    date_from?: string
+    date_to?: string
+    decision?: string
+    approver?: string
+    segment?: string
+    approval_method?: string
+  }) => {
+    const qs = new URLSearchParams()
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null) qs.set(k, String(v))
+      }
+    }
+    return apiFetch<ApprovalHistoryResponse>(`/api/approvals?${qs}`)
+  },
 }
 
 // ---------------------------------------------------------------------------

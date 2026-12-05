@@ -14,9 +14,11 @@ Press Ctrl+C to stop both servers.
 
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -87,11 +89,27 @@ def main():
 
     processes = []
     try:
+        # Clear prototype approval list on every server launch
+        db_path = ROOT / "data" / "runs.db"
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(str(db_path))
+                conn.execute("DELETE FROM approvals")
+                conn.commit()
+                conn.close()
+                print("[*] Cleared prototype approval list.")
+            except Exception:
+                pass
+
+        backend_env = os.environ.copy()
+        backend_env["BI_SERVER_BOOT_ID"] = uuid.uuid4().hex
+
         backend = subprocess.Popen(
             backend_cmd,
             cwd=str(ROOT),
             stdout=sys.stdout,
             stderr=sys.stderr,
+            env=backend_env,
         )
         processes.append(backend)
         time.sleep(1.5)  # Give the backend a moment to start

@@ -77,7 +77,7 @@ export default function ChurnRisk() {
         plan: c.plan || 'Month-to-month',
         tenureMonths: c.tenure_months,
         mrr: c.mrr,
-        risk: Math.round(c.risk_score * 100),
+        risk: c.risk_score <= 1 ? Math.round(c.risk_score * 100) : Math.round(c.risk_score),
         days: c.days ?? 45,
         daysLo: c.days_lo ?? 24,
         daysHi: c.days_hi ?? 75,
@@ -211,8 +211,8 @@ export default function ChurnRisk() {
             </span>
           </div>
           <div className="mt-2 flex items-center justify-between text-xs">
-            <span className="text-rose-400 font-semibold">Immediate Action Needed</span>
-            <span className="text-[#8f9bc3]">Hazard &gt; 0.60</span>
+            <span className="text-rose-400 font-semibold">30-Day Cox PH Projection</span>
+            <span className="text-[#8f9bc3]">From survival model</span>
           </div>
         </div>
 
@@ -511,7 +511,7 @@ export default function ChurnRisk() {
             <div className="mt-5 pt-3 border-t border-white/10 flex items-center gap-3">
               <button
                 type="button"
-                onClick={() => navigate(`/accounts/${selectedAccount.id}`)}
+                onClick={() => navigate(`/customers/${selectedAccount.id}`)}
                 className="px-4 py-2.5 rounded-xl border border-white/10 bg-white/5 text-xs font-semibold text-[#8f9bc3] hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5"
               >
                 <Eye size={13} />
